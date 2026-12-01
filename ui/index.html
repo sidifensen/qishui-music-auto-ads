@@ -83,6 +83,8 @@ body::before{
 .pill.on{color:var(--lime);border-color:rgba(200,255,77,.3)}
 .pill.warn .led{background:var(--amber);box-shadow:0 0 9px var(--amber)}
 .pill.warn{color:var(--amber);border-color:rgba(255,184,77,.3)}
+.pill.err .led{background:var(--rose);box-shadow:0 0 9px var(--rose)}
+.pill.err{color:var(--rose);border-color:rgba(255,90,110,.3)}
 
 /* ============ 两栏网格 ============ */
 .grid{
@@ -914,6 +916,54 @@ function render(d){
   const st = (d && d.runner) || {};
   setText('runState', st.label || st.state || '空闲');
 
+  // 状态大字跟着改颜色，一眼能看出在跑还是停了
+  const rs = $('runState');
+  if(rs){
+    rs.style.color = st.running
+      ? (st.status === 'paused' ? 'var(--amber)' : 'var(--lime)')
+      : '';
+  }
+
+  // 三个按钮的真实可用状态：
+  //   没在跑 → 只能「启动」
+  //   在跑   → 「启动」禁用，「暂停/继续」「停止」可用
+  //   已暂停 → 同上，但「暂停」变成「继续」
+  const running = !!st.running;
+  const paused = st.status === 'paused';
+
+  const bS = $('btnStart'), bP = $('btnPause'), bT = $('btnStop');
+  if(bS){
+    bS.disabled = running;
+    bS.classList.toggle('primary', !running);
+    const l = bS.querySelector('span:last-child');
+    if(l) l.textContent = running ? '运行中' : '启动';
+  }
+  if(bP){
+    bP.disabled = !running;
+    bP.classList.toggle('active', paused);
+    const l = bP.querySelector('span:last-child');
+    if(l) l.textContent = paused ? '继续' : '暂停';
+  }
+  if(bT){
+    bT.disabled = !running;
+  }
+
+  // 右上角两个状态灯：之前一直写死，从没被更新过，
+  // 所以连着手机也显示「未连接」、跑着也显示「空闲」。
+  const pillDev = $('devPillText');
+  if(pillDev) pillDev.textContent = dev.connected ? '已连接' : '未连接';
+  const pillDevBox = $('devPill');
+  if(pillDevBox) pillDevBox.classList.toggle('on', !!dev.connected);
+
+  const pillRun = $('runPillText');
+  if(pillRun) pillRun.textContent = st.label || st.status || '空闲';
+  const pillRunBox = $('runPill');
+  if(pillRunBox){
+    pillRunBox.classList.toggle('on', !!st.running);
+    pillRunBox.classList.toggle('warn', st.status === 'paused');
+    pillRunBox.classList.toggle('err', st.status === 'error');
+  }
+
   const btn = $('btnAutoConnect');
   if(btn && !btn.disabled){
     const lbl = btn.querySelector('span:last-child');
@@ -1298,22 +1348,48 @@ async function refresh(){
 
 /* ================= 脚本控制 ================= */
 
+/* 三个按钮的点击反馈：
+   点了立刻变样（禁用 + 文案变化），等后端返回再刷新，
+   不然要等一两秒才有变化，看着像没点上。 */
+function _btnBusy(id, text){
+  const b = $(id);
+  if(!b) return null;
+  const lbl = b.querySelector('span:last-child');
+  const old = lbl ? lbl.textContent : '';
+  b.disabled = true;
+  if(lbl && text) lbl.textContent = text;
+  return { btn: b, lbl: lbl, old: old };
+}
+
+function _btnRestore(s){
+  if(!s || !s.btn) return;
+  s.btn.disabled = false;
+  if(s.lbl) s.lbl.textContent = s.old;
+}
+
 async function startScript(){
+  const b = _btnBusy('btnStart', '启动中…');
   const r = await post('/api/script/start');
   toast(r.message || (r.ok ? '已启动' : '启动失败'), !r.ok);
-  refresh();
+  await refresh();
+  _btnRestore(b);
 }
 
 async function pauseScript(){
+  const pausedNow = state && state.runner && state.runner.status === 'paused';
+  const b = _btnBusy('btnPause', pausedNow ? '恢复中…' : '暂停中…');
   const r = await post('/api/script/pause');
   toast(r.message || (r.ok ? '已切换暂停' : '操作失败'), !r.ok);
-  refresh();
+  await refresh();
+  _btnRestore(b);
 }
 
 async function stopScript(){
+  const b = _btnBusy('btnStop', '停止中…');
   const r = await post('/api/script/stop');
   toast(r.message || (r.ok ? '已停止' : '停止失败'), !r.ok);
-  refresh();
+  await refresh();
+  _btnRestore(b);
 }
 
 /* ================= 运行日志 ================= */
