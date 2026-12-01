@@ -30,6 +30,10 @@ FAST_INTERVAL = 0.25
 FULL_OCR_GAP = 2.0
 # 判定「倒计时已结束」的替代信号：右上角文字不再含「秒」
 COUNTDOWN_KEY = "秒"
+# 倒计时剩余多少秒时切换紧轮询
+TIGHT_COUNTDOWN = 3
+# 紧轮询间隔（秒），尽可能压小「出现→点击」延迟
+TIGHT_INTERVAL = 0.05
 # ===== 直播广告自救 =====
 # 连续按返回无效几次后，改走上滑
 BACK_FAIL_LIMIT = 2
@@ -61,14 +65,15 @@ click_seq = 0
 
 
 def _find_adb():
-    """优先用 PATH 里的 adb，找不到就用项目 tools 目录自带的。"""
+    """优先用项目 tools 目录自带的 adb，保证版本和行为一致；
+    自带不存在时才回退到 PATH。"""
+    bundled = os.path.join(SCRIPT_DIR, "tools", "platform-tools", "adb.exe")
+    if os.path.isfile(bundled):
+        return bundled
     import shutil
     path_adb = shutil.which("adb") or shutil.which("adb.exe")
     if path_adb:
         return path_adb
-    bundled = os.path.join(SCRIPT_DIR, "tools", "platform-tools", "adb.exe")
-    if os.path.isfile(bundled):
-        return bundled
     return "adb"  # 兜底，让 subprocess 自己报
 
 
@@ -258,9 +263,10 @@ def log_click(screen, target, text, score, x, y, candidates, tag=""):
     print()
 
 
-def run_ocr(screen, region=None):
+def run_ocr(screen, region=None, gray=False):
     """返回 [(text, score, cx, cy), ...]，坐标为原图像素。
-    region=(x0,y0,x1,y1) 像素框时只识别该区域（坐标仍按整屏还原）。"""
+    region=(x0,y0,x1,y1) 像素框时只识别该区域（坐标仍按整屏还原）。
+    gray=True 时先转灰度再识别，小图上能省 30~40% 时间。"""
     h, w = screen.shape[:2]
     img = screen
     off_x = off_y = 0
@@ -272,6 +278,9 @@ def run_ocr(screen, region=None):
             return []
         img = screen[y0:y1, x0:x1]
         off_x, off_y = x0, y0
+
+    if gray and img.ndim == 3:
+        img = cv2.cvtColor(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
 
     ih, iw = img.shape[:2]
     scale = 1.0
@@ -335,23 +344,43 @@ def pick_success(items, sw, sh):
     return int(round(cx)), int(round(cy)), text, score
 
 
+def parse_countdown(items):
+    """从右上角识别结果里读倒计时秒数。
+    「20秒后可领取奖励」「03秒后可领取奖励×」→ 20 / 3。
+    找不到返回 None。"""
+    for text, score, cx, cy in items:
+        norm = normalize_text(text)
+        if COUNTDOWN_KEY not in norm:
+            continue
+        m = re.search(r"(\d{1,2})\s*秒", norm)
+        if m:
+            return int(m.group(1))
+    return None
+
+
 def try_fast_success(screen):
-    """只 OCR 右上角小区域，命中就点。返回 True 表示已点击。"""
+    """只 OCR 右上角小区域。命中「领取成功」就点，否则返回读到的倒计时。
+
+    返回值：
+        ("clicked", None)  已点击
+        ("waiting", 秒数)  还在倒计时
+        ("idle", None)     区域里什么都没有
+    """
     global _success_hits
     if not FAST_CHECK:
-        return False
+        return ("idle", None)
     sh, sw = screen.shape[:2]
     t0 = time.time()
-    items = run_ocr(screen, region=fast_roi_px(screen))
+    items = run_ocr(screen, region=fast_roi_px(screen), gray=True)
     hit = pick_success(items, sw, sh)
     if not hit:
-        return False
+        return ("waiting", parse_countdown(items))
     x, y, text, score = hit
     log_click(screen, "领取成功", text, score, x, y,
               [(score, x, y, text)], tag=f"快速通道 {int((time.time()-t0)*1000)}ms")
     adb_command(["shell", "input", "tap", str(x), str(y)])
     _success_hits += 1
-    return True
+    return ("clicked", None)
 
 
 def find_and_click(screen, items=None):
@@ -450,6 +479,8 @@ back_fail = 0           # 返回键连续无效次数
 swipe_fail = 0          # 上滑连续无效次数
 success_repeat = 0      # 连续点「领取成功」次数（防重复点击）
 last_full = 0.0
+countdown = None        # 上一次读到的倒计时秒数
+_tight_noted = False    # 紧轮询提示只打一次
 
 while True:
     try:
@@ -465,12 +496,18 @@ while True:
         # ---------- 第一优先：右上角「领取成功」快速通道 ----------
         # 注意：弹窗阶段弹窗后面仍可能残影着「领取成功」，所以连点到上限后
         # 必须让位给中央弹窗的「领取奖励」，否则会锁死在快速通道里空转。
-        if success_repeat < SUCCESS_MAX_REPEAT and try_fast_success(screen):
-            miss_count = 0
-            back_fail = swipe_fail = 0
-            success_repeat += 1
-            print(f"⚡ 「领取成功」已点（第{success_repeat}次），立即继续")
-            continue
+        fast_state, fast_cd = try_fast_success(screen)
+        if fast_state == "clicked":
+            if success_repeat < SUCCESS_MAX_REPEAT:
+                miss_count = 0
+                back_fail = swipe_fail = 0
+                success_repeat += 1
+                countdown = None
+                print(f"⚡ 「领取成功」已点（第{success_repeat}次），立即继续")
+                continue
+        elif fast_state == "waiting" and fast_cd is not None:
+            countdown = fast_cd
+
         if success_repeat >= SUCCESS_MAX_REPEAT:
             print("· 快速通道连点已达上限，转整屏识别找中央「领取奖励」")
             success_repeat = 0
@@ -519,18 +556,29 @@ while True:
             time.sleep(CLICK_COOLDOWN)
             continue
 
-        # ---------- 未命中：短睡后继续，容忍广告倒计时 ----------
+        # ---------- 未命中：按倒计时决定下一轮节奏 ----------
         elapsed = time.time() - loop_start
-        time.sleep(max(0.0, FAST_INTERVAL - elapsed) if not need_full else POLL_INTERVAL)
-        miss_count += 1
-        if miss_count % 20 == 0:
-            print(f"· 等待中… 连续 {miss_count} 轮未命中（广告可能还在倒计时）")
-        if miss_count >= MISS_LIMIT:
-            print(f"⚠️ 连续 {MISS_LIMIT} 轮未匹配，判定为异常页面，上滑并返回")
-            adb_command(["shell", "input", "keyevent", "4"])
-            swipe_up(screen, "异常页面")
-            miss_count = 0
-            time.sleep(1.5)
+        if countdown is not None and countdown <= TIGHT_COUNTDOWN:
+            # 倒计时快结束了，进入紧轮询，把「出现→点击」的延迟压到最小
+            sleep_for = max(0.0, TIGHT_INTERVAL - elapsed)
+            if not _tight_noted:
+                print(f"🎯 倒计时 {countdown} 秒，切换紧轮询 {TIGHT_INTERVAL}s")
+                _tight_noted = True
+        else:
+            sleep_for = max(0.0, FAST_INTERVAL - elapsed) if not need_full else POLL_INTERVAL
+            _tight_noted = False
+        time.sleep(sleep_for)
+
+        if need_full:
+            miss_count += 1
+            if miss_count % 20 == 0:
+                print(f"· 等待中… 连续 {miss_count} 轮未命中（广告可能还在倒计时）")
+            if miss_count >= MISS_LIMIT:
+                print(f"⚠️ 连续 {MISS_LIMIT} 轮未匹配，判定为异常页面，上滑并返回")
+                adb_command(["shell", "input", "keyevent", "4"])
+                swipe_up(screen, "异常页面")
+                miss_count = 0
+                time.sleep(1.5)
 
     except KeyboardInterrupt:
         print("\n已停止")
