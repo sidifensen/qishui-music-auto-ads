@@ -56,10 +56,19 @@ def adb(*args, timeout=30):
 
 
 def list_devices():
+    """列出设备，并按「同一台手机」去重。
+
+    Android 11+ 的无线调试会通过 mDNS 广播服务，adb 自动连上一条；
+    用户再手动 adb connect 就会多出第二条。两条其实是同一台手机，
+    不去重的话脚本执行 adb 命令会报 more than one device。
+    去重规则：同一 product+model 视为同一设备，优先保留 mDNS 连接。
+    """
     rc, out, err = adb("devices", "-l")
-    devices = []
     if rc != 0:
-        return devices, err.decode("utf-8", "replace").strip()
+        return [], err.decode("utf-8", "replace").strip()
+
+    raw = []
+    stale = []
     for line in out.decode("utf-8", "replace").splitlines()[1:]:
         line = line.strip()
         if not line:
@@ -67,18 +76,46 @@ def list_devices():
         parts = line.split()
         serial = parts[0]
         state = parts[1] if len(parts) > 1 else "unknown"
+        # offline 的连接不参与，顺手清掉，否则会导致 more than one device
+        if state != "device":
+            if ":" in serial:
+                stale.append(serial)
+            continue
         info = {}
         for p in parts[2:]:
             if ":" in p:
                 k, v = p.split(":", 1)
                 info[k] = v
-        devices.append({
+        raw.append({
             "serial": serial,
             "state": state,
             "model": info.get("model", ""),
             "product": info.get("product", ""),
             "wireless": ":" in serial or "_adb-tls" in serial,
+            "_mdns": "_adb-tls" in serial,
         })
+
+    # 按 product+model 去重，mDNS 连接优先
+    seen = {}
+    for d in raw:
+        key = (d["product"], d["model"])
+        if key == ("", ""):
+            key = (d["serial"],)
+        if key not in seen:
+            seen[key] = d
+        elif d["_mdns"] and not seen[key]["_mdns"]:
+            seen[key] = d
+
+    for sr in stale:
+        try:
+            adb("disconnect", sr, timeout=5)
+        except Exception:
+            pass
+
+    devices = []
+    for d in seen.values():
+        d.pop("_mdns", None)
+        devices.append(d)
     return devices, ""
 
 
@@ -106,8 +143,14 @@ def _decode_png(raw: bytes):
 
 def grab_screen():
     """截一张图，返回 BGR ndarray 或 None。
-    单次 adb shell 里串行 screencap + cat，比两次往返快约 700ms。"""
-    rc, out, _ = adb("exec-out", "sh", "-c",
+
+    必须带 -s 锁定设备：USB 和无线同时连着一台手机时，
+    不带 -s 会报 more than one device/emulator，预览就黑屏。
+    """
+    dev = pick_device()
+    if not dev:
+        return None
+    rc, out, _ = adb("-s", dev["serial"], "exec-out", "sh", "-c",
                      "screencap -p /data/local/tmp/_cs.png && cat /data/local/tmp/_cs.png",
                      timeout=25)
     if rc != 0:
@@ -131,15 +174,42 @@ def device_snapshot():
     mb = re.search(r"level:\s*(\d+)", out3.decode("utf-8", "replace"))
     if mb:
         battery = mb.group(1) + "%"
+    serial = dev["serial"]
+    # 市场名：vivo 用 ro.vivo.market.name，其他厂商回退到 model
+    market = ""
+    for prop in ("ro.vivo.market.name", "ro.config.marketing_name",
+                 "ro.product.marketname", "ro.oppo.market.name",
+                 "ro.product.model"):
+        rc, out, _ = adb("-s", serial, "shell", "getprop", prop)
+        v = out.decode("utf-8", "replace").strip()
+        if v:
+            market = v
+            break
+
+    brand = ""
+    rc, out, _ = adb("-s", serial, "shell", "getprop", "ro.product.brand")
+    if rc == 0:
+        brand = out.decode("utf-8", "replace").strip()
+
+    # 手机自身 WiFi 地址，给连接框做默认值
+    wifi_ip = ""
+    rc, out, _ = adb("-s", serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0")
+    m_ip = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out.decode("utf-8", "replace"))
+    if m_ip:
+        wifi_ip = m_ip.group(1)
+
     return {
         "connected": True,
         "devices": list_devices()[0],
-        "serial": dev["serial"],
-        "model": dev["model"],
+        "serial": serial,
+        "model": market or dev["model"],
+        "raw_model": dev["model"],
+        "brand": brand,
         "wireless": dev["wireless"],
         "focus": focus,
         "size": size[-1] if size else "",
         "battery": battery,
+        "wifi_ip": wifi_ip,
         "in_app": focus.startswith(APP_PACKAGE),
     }
 

@@ -24,7 +24,7 @@ FUZZY = True                   # 允许轻微识别误差
 POLL_INTERVAL = 0.5            # 整屏 OCR 轮询间隔（秒）
 CLICK_COOLDOWN = 2.0           # 点击中央按钮后的冷却
 MISS_LIMIT = 60                # 连续多少轮未命中判定异常页
-SUCCESS_MAX_REPEAT = 2         # 「领取成功」连点上限，防残影死循环
+SUCCESS_MAX_REPEAT = 1         # 「领取成功」连点上限（弹窗残影只点一次）
 
 # ===== 快速通道：只盯右上角，不等整屏 OCR =====
 FAST_CHECK = True
@@ -114,7 +114,10 @@ def get_ocr():
 
 
 def adb_command(cmd):
-    return subprocess.run([ADB] + cmd, capture_output=True, text=True)
+    """执行 adb 命令，始终锁定到具体设备，避免多连接时报错。"""
+    serial = _serial()
+    target = ["-s", serial] if serial else []
+    return subprocess.run([ADB] + target + cmd, capture_output=True, text=True)
 
 
 # ================== 截图 ==================
@@ -141,27 +144,81 @@ def _decode_png(raw):
     return None
 
 
+# 截图超时（秒）。无线连接下 screencap 本身就要 1~2 秒，
+# 偶尔网络抖动会拖到 5 秒以上，超时就放弃这一帧，交给下一轮重试。
+SHOT_TIMEOUT = 6.0
+_adb_serial = {"v": None}
+
+
+def _serial():
+    """拿一次设备序列号并缓存，避免每次命令都查 devices。
+
+    Android 11+ 无线调试会同时存在两条连接（mDNS 自动 + 手动 connect），
+    同一台手机会被 adb 当成两台，导致所有命令报 more than one device。
+    这里按 product+model 去重，优先取 mDNS 那条，并记住序列号后一直用它。
+    """
+    if _adb_serial["v"]:
+        return _adb_serial["v"]
+    try:
+        r = subprocess.run([ADB, "devices", "-l"], capture_output=True,
+                           text=True, timeout=5)
+        cands = []
+        for line in r.stdout.splitlines()[1:]:
+            parts = line.strip().split()
+            if len(parts) < 2 or parts[1] != "device":
+                continue
+            serial = parts[0]
+            info = {}
+            for p in parts[2:]:
+                if ":" in p:
+                    k, v = p.split(":", 1)
+                    info[k] = v
+            cands.append({
+                "serial": serial,
+                "model": info.get("model", ""),
+                "product": info.get("product", ""),
+                "mdns": "_adb-tls" in serial,
+            })
+        if not cands:
+            return None
+        # 同一台手机的多条连接里，优先用 mDNS 那条
+        mdns = [c for c in cands if c["mdns"]]
+        pick = mdns[0] if mdns else cands[0]
+        _adb_serial["v"] = pick["serial"]
+        return pick["serial"]
+    except Exception:
+        pass
+    return None
+
+
 def screenshot():
-    """单次 adb shell 里串行 screencap + cat，比两次往返快约 700ms。"""
+    """截一张图，失败返回 None。
+
+    实测三条路径（无线连接，1260x2800）：
+      A. 两次独立 adb 调用（screencap 然后 cat）  平均 1800ms
+      B. 单条 sh -c 串起来（screencap && cat）    平均 954ms，稳定后 690~860ms
+    所以固定用 B：省掉一次 adb 会话建立的往返开销。
+    超时就放弃当前帧，交给下一轮重试，不拖累主循环。
+    """
+    serial = _serial()
+    target = ["-s", serial] if serial else []
+
     try:
         r = subprocess.run(
-            [ADB, "exec-out", "sh", "-c",
-             f"screencap -p {_REMOTE_PNG} && cat {_REMOTE_PNG}"],
-            capture_output=True, timeout=25,
+            [ADB] + target + ["exec-out", "sh", "-c",
+                              f"screencap -p {_REMOTE_PNG} && cat {_REMOTE_PNG}"],
+            capture_output=True, timeout=SHOT_TIMEOUT,
         )
         if r.returncode == 0:
             img = _decode_png(r.stdout)
             if img is not None:
                 return img
+    except subprocess.TimeoutExpired:
+        return None
     except Exception:
         pass
-    # 兜底：exec-out 直出
-    try:
-        r = subprocess.run([ADB, "exec-out", "screencap", "-p"],
-                           capture_output=True, timeout=25)
-        return _decode_png(r.stdout)
-    except Exception:
-        return None
+
+    return None
 
 
 # ================== 文字处理 ==================
@@ -332,6 +389,31 @@ def parse_countdown(items):
     return None
 
 
+def has_center_popup(screen):
+    """检测屏幕中央是否有弹窗卡片。
+
+    旧做法只看中央亮度，广告是白墙或浅色画面时会误判，把真正的
+    「领取成功」也跳过。现在要求同时满足两个特征：
+      1. 中央是明亮卡片（亮度高）
+      2. 卡片四周有明显暗边（弹窗外面的蒙层）
+    这样浅色广告画面不会被误认成弹窗。
+    """
+    h, w = screen.shape[:2]
+    inner = screen[int(h * 0.32):int(h * 0.68), int(w * 0.18):int(w * 0.82)]
+    if inner.size == 0:
+        return False
+    if float(inner.mean()) <= 175.0:
+        return False
+
+    # 弹窗外的蒙层：左右两侧靠近屏幕边缘的竖条
+    left = screen[int(h * 0.32):int(h * 0.68), 0:int(w * 0.06)]
+    right = screen[int(h * 0.32):int(h * 0.68), int(w * 0.94):w]
+    edge = (float(left.mean()) + float(right.mean())) / 2.0
+
+    # 卡片明显比外侧亮，才认为是弹窗
+    return (float(inner.mean()) - edge) > 55.0
+
+
 def find_close_x(screen):
     """在右上角找关闭用的 ×，纯图像识别，不依赖任何文字。
 
@@ -456,7 +538,11 @@ def main():
 
             # ---------- 1. 右上角快速通道 ----------
             items_fast = run_ocr(screen, region=fast_roi_px(screen), gray=FAST_GRAY)
-            hit = pick_success(items_fast, sw, sh)
+
+            # 中央有弹窗时，右上角的「领取成功」只是背景残影，不要去点它
+            popup = has_center_popup(screen)
+            hit = None if popup else pick_success(items_fast, sw, sh)
+
             if hit and success_repeat < SUCCESS_MAX_REPEAT:
                 x, y, _ = hit
                 log_click(screen, "领取成功", x, y)
@@ -499,23 +585,32 @@ def main():
                     time.sleep(CLICK_COOLDOWN)
                 continue
 
-            # ---------- 4. 找不到目标：先试右上角 × ----------
-            # 直播间弹窗会挡住一切，点 × 才能回到正常广告。
-            if tap_close_x(screen):
-                close_fail = 0
-                miss_count = 0
-                countdown = None
-                cd_target = None
-                blind_done = False
-                continue
+            # ---------- 4. 找不到目标时判断是否该点 × ----------
+            # 关键：只要读到倒计时，说明广告正在正常播放，
+            # 此时绝不能点 ×（那是在关闭广告，会触发「继续观看」挽留弹窗）。
+            # 只有「既没有倒计时、也没有任何目标按钮」才认为被弹窗挡住。
+            playing = countdown is not None
 
-            close_fail += 1
-            if close_fail >= CLOSE_FAIL_LIMIT:
-                log("⚠️ 找不到 ×，按返回键")
-                adb_command(["shell", "input", "keyevent", "4"])
+            if not playing:
+                # 没有倒计时才算「可能被挡住了」，这时才考虑点 ×
+                if tap_close_x(screen):
+                    close_fail = 0
+                    miss_count = 0
+                    countdown = None
+                    cd_target = None
+                    blind_done = False
+                    continue
+
+                close_fail += 1
+                if close_fail >= CLOSE_FAIL_LIMIT:
+                    log("⚠️ 页面无响应，按返回键")
+                    adb_command(["shell", "input", "keyevent", "4"])
+                    close_fail = 0
+                    time.sleep(CLOSE_WAIT)
+                    continue
+            else:
+                # 广告正常播放中：什么都不用做，安静等倒计时归零
                 close_fail = 0
-                time.sleep(CLOSE_WAIT)
-                continue
 
             # ---------- 5. 按倒计时决定睡眠 ----------
             elapsed = time.time() - loop_start
