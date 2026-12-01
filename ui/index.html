@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>汽水音乐 · 自动领取</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Noto+Sans+SC:wght@400;500;700&display=swap');
+
+:root{
+  --bg:#0A0C0E; --panel:#11151A; --panel-2:#161C22;
+  --line:#1F2731; --line-2:#2A3542;
+  --text:#C8D4E0; --dim:#6E8090; --faint:#41505F;
+  --lime:#C8FF4D; --amber:#FFB84D; --rose:#FF6B7A; --cyan:#4DD8FF;
+}
+
+*{box-sizing:border-box;margin:0;padding:0}
+
+html,body{
+  height:100%;
+  overflow:hidden;
+  background:var(--bg);
+  color:var(--text);
+  font-family:'Noto Sans SC',sans-serif;
+}
+
+body::before{
+  content:'';position:fixed;inset:0;
+  background-image:
+    linear-gradient(var(--line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--line) 1px, transparent 1px);
+  background-size:44px 44px;
+  opacity:.13;pointer-events:none;z-index:0;
+}
+
+/* ============ 整体骨架 ============ */
+.shell{
+  position:relative;z-index:1;
+  height:100vh;height:100dvh;
+  display:flex;flex-direction:column;
+  padding:10px 14px 14px;gap:10px;
+  overflow:hidden;
+}
+
+.top{
+  flex:0 0 auto;height:40px;
+  display:flex;align-items:center;justify-content:space-between;gap:16px;
+  padding:0 4px;border-bottom:1px solid var(--line-2);
+}
+
+.brand{display:flex;align-items:center;gap:11px;min-width:0}
+.brand h1{
+  font-size:16px;font-weight:700;color:#E8F0F8;
+  display:flex;align-items:center;gap:9px;white-space:nowrap;
+}
+.brand h1 .dot{
+  width:7px;height:7px;border-radius:50%;background:var(--lime);
+  box-shadow:0 0 12px var(--lime);flex:0 0 auto;
+  animation:pulse 2.4s ease-in-out infinite;
+}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.8)}}
+
+.top-right{display:flex;align-items:center;gap:8px;flex:0 0 auto}
+.clock{
+  font-family:'JetBrains Mono',monospace;font-size:12px;
+  color:var(--dim);font-variant-numeric:tabular-nums;
+}
+.pill{
+  display:flex;align-items:center;gap:7px;padding:5px 11px;
+  border:1px solid var(--line-2);border-radius:2px;
+  font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.08em;
+  color:var(--dim);background:var(--panel);white-space:nowrap;
+}
+.pill .led{width:5px;height:5px;border-radius:50%;background:var(--faint);flex:0 0 auto}
+.pill.on .led{background:var(--lime);box-shadow:0 0 9px var(--lime)}
+.pill.on{color:var(--lime);border-color:rgba(200,255,77,.3)}
+.pill.warn .led{background:var(--amber);box-shadow:0 0 9px var(--amber)}
+.pill.warn{color:var(--amber);border-color:rgba(255,184,77,.3)}
+
+/* ============ 两栏网格 ============ */
+.grid{
+  flex:1 1 auto;min-height:0;
+  display:grid;
+  grid-template-columns:clamp(260px,22vw,340px) minmax(0,1fr);
+  grid-template-rows:minmax(0,1fr);
+  gap:10px;
+}
+
+.panel{
+  background:var(--panel);
+  border:1px solid var(--line);
+  border-radius:3px;
+  display:flex;flex-direction:column;
+  min-height:0;min-width:0;
+  overflow:hidden;
+}
+
+.panel-head{
+  flex:0 0 auto;height:36px;
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:0 12px;
+  border-bottom:1px solid var(--line);
+  background:var(--panel-2);
+}
+.panel-head h2{
+  font-family:'JetBrains Mono',monospace;font-size:10px;font-weight:500;
+  letter-spacing:.18em;text-transform:uppercase;color:var(--dim);white-space:nowrap;
+}
+.panel-head .meta{
+  font-family:'JetBrains Mono',monospace;font-size:9px;
+  color:var(--faint);white-space:nowrap;
+}
+
+/* ============ 左：设备 ============ */
+.device-body{
+  flex:1 1 auto;min-height:0;min-width:0;
+  display:flex;flex-direction:column;gap:8px;
+  padding:10px 12px;
+  overflow:hidden;
+}
+
+.phone{
+  position:relative;
+  flex:1 1 auto;min-height:0;
+  width:100%;
+  background:#050708;
+  border:1px solid var(--line-2);
+  border-radius:8px;
+  overflow:hidden;
+  cursor:crosshair;
+  display:flex;align-items:center;justify-content:center;
+}
+.phone img{
+  max-width:100%;max-height:100%;
+  object-fit:contain;display:block;
+}
+.phone .offline{
+  position:absolute;inset:0;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;
+  background:rgba(5,7,8,.95);color:var(--faint);
+  font-family:'JetBrains Mono',monospace;font-size:10px;
+  text-align:center;padding:14px;line-height:1.9;
+}
+.phone .hint{
+  position:absolute;left:50%;bottom:6px;transform:translateX(-50%);
+  font-family:'JetBrains Mono',monospace;font-size:8.5px;letter-spacing:.08em;
+  color:rgba(200,255,77,.55);background:rgba(5,7,8,.85);
+  padding:2px 7px;border-radius:2px;pointer-events:none;white-space:nowrap;
+}
+
+.dev-strip{
+  flex:0 0 auto;
+  display:flex;flex-wrap:wrap;gap:4px 12px;
+  justify-content:center;
+  font-family:'JetBrains Mono',monospace;font-size:10px;line-height:1.5;
+  color:var(--text);
+}
+.dev-strip span{display:inline-flex;align-items:baseline;gap:4px;min-width:0}
+.dev-strip .k{color:var(--faint)}
+.dev-strip b{
+  font-weight:400;max-width:110px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+
+/* ============ 控件 ============ */
+.btn{
+  appearance:none;
+  border:1px solid var(--line-2);
+  background:var(--panel-2);
+  color:var(--text);
+  font-family:'JetBrains Mono',monospace;
+  font-size:10.5px;letter-spacing:.06em;
+  padding:7px 12px;border-radius:2px;
+  cursor:pointer;transition:all .15s;white-space:nowrap;
+}
+.btn:hover:not(:disabled){border-color:var(--faint);background:#1B232B;color:#E8F0F8}
+.btn:active:not(:disabled){transform:translateY(1px)}
+.btn:disabled{opacity:.28;cursor:not-allowed}
+.btn:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
+.btn.primary{border-color:var(--lime);color:var(--lime);background:rgba(200,255,77,.07)}
+.btn.primary:hover:not(:disabled){background:rgba(200,255,77,.16);box-shadow:0 0 18px rgba(200,255,77,.18)}
+.btn.danger{border-color:rgba(255,107,122,.45);color:var(--rose);background:rgba(255,107,122,.06)}
+.btn.danger:hover:not(:disabled){background:rgba(255,107,122,.14)}
+.btn.tiny{padding:4px 9px;font-size:9.5px}
+
+.ctrl-bar{
+  flex:0 0 auto;
+  display:flex;flex-wrap:wrap;align-items:center;gap:6px;
+  padding:9px 14px;
+  border-bottom:1px solid var(--line);
+  background:var(--panel-2);
+}
+.ctrl-bar .btn{padding:5px 10px;font-size:10px}
+.ctrl-bar .bright-row{flex:0 0 auto;min-width:150px;margin-left:auto}
+.ctrl-bar .connect{flex:0 0 auto;display:flex;gap:5px}
+.ctrl-bar .connect input{width:110px}
+
+.bright-row{
+  display:flex;align-items:center;gap:8px;
+  font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--faint);
+}
+.bright-row .bl{flex:0 0 auto}
+.bright-row .bv{
+  flex:0 0 auto;width:26px;text-align:right;
+  color:var(--text);font-variant-numeric:tabular-nums;
+}
+.bright-row input[type=range]{
+  flex:1;min-width:0;height:3px;-webkit-appearance:none;
+  background:var(--line-2);border-radius:2px;outline:none;cursor:pointer;
+}
+.bright-row input[type=range]::-webkit-slider-thumb{
+  -webkit-appearance:none;width:11px;height:11px;border-radius:50%;
+  background:var(--lime);box-shadow:0 0 6px rgba(200,255,77,.6);cursor:pointer;
+}
+
+.connect{display:flex;gap:5px}
+.connect input{
+  background:var(--bg);border:1px solid var(--line-2);color:var(--text);
+  font-family:'JetBrains Mono',monospace;font-size:10px;
+  padding:6px 8px;border-radius:2px;min-width:0;
+}
+.connect input:focus{outline:none;border-color:var(--lime)}
+.connect input::placeholder{color:var(--faint)}
+
+/* ============ 中：运行 + 日志 ============ */
+.center{
+  flex:1 1 auto;min-height:0;min-width:0;
+  display:flex;flex-direction:column;
+  overflow:hidden;
+}
+
+.runbar{
+  flex:0 0 auto;
+  display:flex;align-items:center;justify-content:space-between;gap:14px;
+  padding:14px 16px;
+  border-bottom:1px solid var(--line);
+  background:linear-gradient(135deg,var(--panel-2),#0E1319);
+  position:relative;
+}
+.runbar::before{
+  content:'';position:absolute;left:0;top:0;bottom:0;width:2px;
+  background:var(--lime);opacity:0;transition:opacity .3s;
+}
+.runbar.running::before{opacity:1;box-shadow:0 0 16px var(--lime)}
+.runbar .lb{
+  font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.18em;
+  text-transform:uppercase;color:var(--faint);margin-bottom:5px;
+}
+.runbar .val{font-size:22px;font-weight:700;color:#E8F0F8}
+.runbar.running .val{color:var(--lime)}
+.btns{display:flex;gap:7px}
+
+.stats{
+  flex:0 0 auto;
+  display:grid;grid-template-columns:repeat(3,1fr);
+  gap:1px;background:var(--line);
+  border-bottom:1px solid var(--line);
+}
+.stat{background:var(--panel);padding:clamp(8px,1.8vh,16px) 18px;min-width:0}
+.stat .n{
+  font-family:'JetBrains Mono',monospace;font-size:clamp(22px,3.2vh,32px);
+  font-weight:700;line-height:1;color:#E8F0F8;
+  font-variant-numeric:tabular-nums;letter-spacing:-.02em;
+}
+.stat .n.lime{color:var(--lime)}
+.stat .n.amber{color:var(--amber)}
+.stat .l{
+  font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.14em;
+  text-transform:uppercase;color:var(--faint);margin-top:7px;
+}
+
+.log-head{
+  flex:0 0 auto;
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:6px 14px;
+  border-top:1px solid var(--line);
+  border-bottom:1px solid var(--line);
+  background:var(--panel-2);
+  font-family:'JetBrains Mono',monospace;font-size:9.5px;
+  letter-spacing:.14em;text-transform:uppercase;color:var(--faint);
+}
+
+.log-list{
+  flex:1 1 auto;min-height:80px;
+  overflow-y:auto;
+  padding:8px 0;
+  font-family:'JetBrains Mono',monospace;font-size:11.5px;line-height:2;
+}
+.log-line{
+  display:flex;gap:9px;padding:1px 12px;
+  border-left:2px solid transparent;word-break:break-word;
+}
+.log-line:hover{background:rgba(255,255,255,.025)}
+.log-line .ts{color:var(--faint);flex:0 0 auto;user-select:none;font-size:10.5px}
+.log-line .msg{color:var(--dim);flex:1;min-width:0}
+.log-line.hit{border-left-color:var(--lime);background:rgba(200,255,77,.05)}
+.log-line.hit .msg{color:var(--lime);font-weight:500}
+.log-line.warn{border-left-color:var(--amber)}
+.log-line.warn .msg{color:var(--amber)}
+.log-line.err{border-left-color:var(--rose)}
+.log-line.err .msg{color:var(--rose)}
+.log-line.sys .msg{color:var(--faint);font-style:italic}
+
+.empty{
+  padding:24px 12px;text-align:center;
+  font-family:'JetBrains Mono',monospace;font-size:11px;
+  color:var(--faint);line-height:1.9;
+}
+
+::-webkit-scrollbar{width:7px;height:7px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--line-2);border-radius:4px}
+::-webkit-scrollbar-thumb:hover{background:var(--faint)}
+
+#toasts{position:fixed;bottom:16px;right:16px;z-index:100;display:flex;flex-direction:column;gap:7px}
+.toast{
+  background:var(--panel-2);border:1px solid var(--line-2);border-left:2px solid var(--lime);
+  color:var(--text);font-family:'JetBrains Mono',monospace;font-size:11px;
+  padding:10px 14px;border-radius:2px;box-shadow:0 8px 28px rgba(0,0,0,.6);
+  animation:slideIn .2s ease;max-width:300px;
+}
+.toast.err{border-left-color:var(--rose);color:var(--rose)}
+@keyframes slideIn{from{opacity:0;transform:translateX(16px)}to{opacity:1;transform:none}}
+
+/* ============ 响应式 ============ */
+@media(max-width:1080px){
+  .grid{grid-template-columns:clamp(220px,26vw,280px) minmax(0,1fr);gap:8px}
+  .ctrl-bar{padding:7px 10px;gap:5px}
+  .ctrl-bar .btn{padding:4px 8px;font-size:9.5px}
+  .ctrl-bar .bright-row{min-width:110px}
+  .ctrl-bar .connect input{width:80px}
+}
+
+@media(max-width:820px){
+  html,body{overflow:auto;height:auto}
+  .shell{height:auto;min-height:100dvh;padding:8px;gap:8px;overflow:visible}
+  .grid{display:flex;flex-direction:column;gap:8px;min-height:0}
+  .grid > .panel:nth-child(1){order:2}
+  .grid > .panel:nth-child(2){order:1}
+  .panel{min-height:0}
+  .device-body{padding:8px}
+  .phone{flex:0 0 auto;height:56vh}
+  .ctrl-bar{padding:8px;gap:5px}
+  .ctrl-bar .btn{flex:1 1 calc(50% - 5px);padding:8px 6px;font-size:11px}
+  .ctrl-bar .bright-row{flex:1 1 100%;margin-left:0}
+  .ctrl-bar .connect{flex:1 1 100%}
+  .ctrl-bar .connect input{flex:1;width:auto}
+  .top{height:auto;padding:6px 0;flex-wrap:wrap;gap:6px}
+  .brand h1{font-size:14px}
+  .runbar{padding:10px 12px}
+  .runbar .val{font-size:18px}
+  .stat{padding:12px 14px}
+  .stat .n{font-size:26px}
+  .log-list{min-height:200px;max-height:46vh}
+}
+</style>
+</head>
+<body>
+<div class="shell">
+
+  <header class="top">
+    <div class="brand"><h1><span class="dot"></span>汽水音乐 · 自动领取</h1></div>
+    <div class="top-right">
+      <span class="clock" id="clock">--:--:--</span>
+      <div class="pill" id="devPill"><span class="led"></span><span id="devPillText">未连接</span></div>
+      <div class="pill" id="runPill"><span class="led"></span><span id="runPillText">空闲</span></div>
+    </div>
+  </header>
+
+  <div class="grid">
+
+    <!-- 左：设备 -->
+    <div class="panel">
+      <div class="panel-head"><h2>设备</h2><span class="meta" id="devCount">—</span></div>
+      <div class="device-body">
+        <div class="phone" id="phone">
+          <img id="screen" alt="">
+          <div class="offline" id="offline">未检测到设备</div>
+          <div class="hint" id="hint" style="display:none">点画面 = 远程点击</div>
+        </div>
+        <div class="dev-strip">
+          <span><i class="k">型号</i><b id="mModel">—</b></span>
+          <span><i class="k">连接</i><b id="mLink">—</b></span>
+          <span><i class="k">电量</i><b id="mBattery">—</b></span>
+          <span><i class="k">前台</i><b id="mFocus">—</b></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 右：运行 + 日志 -->
+    <div class="panel">
+      <div class="panel-head"><h2>运行</h2><span class="meta" id="pidMeta">—</span></div>
+
+      <div class="ctrl-bar">
+        <button class="btn" id="btnDim" onclick="toggleDim()">黑屏运行</button>
+        <button class="btn" id="btnRestore" onclick="restoreBrightness()">恢复亮度</button>
+        <button class="btn" id="btnDnd" onclick="toggleDnd()">屏蔽通知</button>
+        <button class="btn" id="btnMute" onclick="toggleMute()">一键静音</button>
+        <div class="bright-row">
+          <span class="bl">亮度</span>
+          <input type="range" id="bright" min="0" max="100" value="50"
+                 oninput="onBright(this.value)" onchange="commitBright(this.value)">
+          <span class="bv" id="brightVal">50</span>
+        </div>
+        <div class="connect">
+          <input type="text" id="addr" placeholder="IP:端口">
+          <button class="btn" onclick="connectDevice()">连接</button>
+        </div>
+      </div>
+
+      <div class="center">
+        <div class="runbar" id="runbar">
+          <div>
+            <div class="lb">当前状态</div>
+            <div class="val" id="runState">空闲</div>
+          </div>
+          <div class="btns">
+            <button class="btn primary" id="btnStart" onclick="startScript()">启动</button>
+            <button class="btn" id="btnPause" onclick="pauseScript()">暂停</button>
+            <button class="btn danger" id="btnStop" onclick="stopScript()">停止</button>
+          </div>
+        </div>
+
+        <div class="stats">
+          <div class="stat"><div class="n lime" id="sTotal">0</div><div class="l">今日领取</div></div>
+          <div class="stat"><div class="n" id="sCycle">0</div><div class="l">完成轮次</div></div>
+          <div class="stat"><div class="n amber" id="sSession">00:00</div><div class="l">运行时长</div></div>
+        </div>
+
+        <div class="log-head">
+          <span>运行日志</span>
+          <div style="display:flex;gap:5px">
+            <button class="btn tiny" onclick="clearLogs()">清空</button>
+            <button class="btn tiny" id="btnAuto" style="color:var(--lime)" onclick="toggleAuto()">自动</button>
+          </div>
+        </div>
+        <div class="log-list" id="logList"><div class="empty">等待启动</div></div>
+      </div>
+    </div>
+
+  </div>
+</div>
+<div id="toasts"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let state = null, autoScroll = true, logCount = 0;
+let dimmed = false, dndOn = false, muted = false;
+
+function toast(msg, isErr){
+  const el = document.createElement('div');
+  el.className = 'toast' + (isErr ? ' err' : '');
+  el.textContent = msg;
+  $('toasts').appendChild(el);
+  setTimeout(()=>{ el.style.opacity='0'; el.style.transition='opacity .3s';
+    setTimeout(()=>el.remove(), 300); }, 2400);
+}
+
+function fmtDur(sec){
+  sec = Math.floor(sec || 0);
+  const h = Math.floor(sec/3600), m = Math.floor(sec%3600/60), s = sec%60;
+  return h > 0
+    ? h + ':' + String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0')
+    : String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0');
+}
+
+async function post(url, body){
+  const r = await fetch(url, {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: body ? JSON.stringify(body) : undefined
+  });
+  return r.json();
+}
+
+setInterval(()=>{ $('clock').textContent = new Date().toTimeString().slice(0,8); }, 1000);
+
+/* ---------- 渲染 ---------- */
+function render(d){
+  state = d;
+  const dev = d.device || {}, run = d.runner || {}, st = d.stats || {};
+
+  const online = !!dev.connected;
+  $('devPill').className = 'pill' + (online ? ' on' : '');
+  $('devPillText').textContent = online ? '设备在线' : '未连接';
+  $('devCount').textContent = ((dev.devices || []).length) + ' 台';
+
+  $('offline').style.display = online ? 'none' : 'flex';
+  $('hint').style.display = online ? 'block' : 'none';
+  if(!online) $('screen').removeAttribute('src');
+
+  $('mModel').textContent = dev.model || '—';
+  $('mLink').textContent = online ? (dev.wireless ? '无线' : 'USB') : '—';
+  $('mBattery').textContent = dev.battery || '—';
+  const f = dev.focus || '';
+  $('mFocus').textContent = f ? (dev.in_app ? '汽水音乐' : f.split('/')[0]) : '—';
+
+  const running = !!run.running, paused = run.status === 'paused';
+  let lb = '空闲', cls = '';
+  if(paused){ lb = '已暂停'; cls = 'warn'; }
+  else if(running){ lb = '运行中'; cls = 'on'; }
+
+  $('runPill').className = 'pill ' + cls;
+  $('runPillText').textContent = lb;
+  $('runState').textContent = lb;
+  $('runbar').className = 'runbar' + (running && !paused ? ' running' : '');
+  $('pidMeta').textContent = running ? ('PID ' + run.pid) : '—';
+
+  $('btnStart').disabled = running;
+  $('btnStop').disabled = !running;
+  $('btnPause').disabled = !running;
+  $('btnPause').textContent = paused ? '恢复' : '暂停';
+
+  $('sTotal').textContent = st.total || 0;
+  $('sCycle').textContent = st.cycles || 0;
+  $('sSession').textContent = fmtDur(run.session_seconds || st.session_seconds);
+}
+
+/* ---------- 日志 ---------- */
+function classify(msg){
+  if(/第 \d+ 次点击|已点/.test(msg)) return 'hit';
+  if(/^⚠️/.test(msg)) return 'warn';
+  if(/^❌|错误|Traceback/.test(msg)) return 'err';
+  if(/脚本|已暂停|已恢复/.test(msg)) return 'sys';
+  return '';
+}
+
+function addLog(item){
+  const list = $('logList');
+  if(logCount === 0) list.innerHTML = '';
+  const div = document.createElement('div');
+  div.className = 'log-line ' + classify(item.msg);
+  const ts = document.createElement('span');
+  ts.className = 'ts'; ts.textContent = item.t;
+  const msg = document.createElement('span');
+  msg.className = 'msg'; msg.textContent = item.msg;
+  div.appendChild(ts); div.appendChild(msg);
+  list.appendChild(div);
+  logCount++;
+  while(list.children.length > 400) list.removeChild(list.firstChild);
+  if(autoScroll) list.scrollTop = list.scrollHeight;
+}
+
+function clearLogs(){ $('logList').innerHTML = '<div class="empty">日志已清空</div>'; logCount = 0; }
+function toggleAuto(){ autoScroll = !autoScroll; $('btnAuto').style.color = autoScroll ? 'var(--lime)' : ''; }
+
+/* ---------- SSE ---------- */
+function connectSSE(){
+  const es = new EventSource('/api/stream');
+  es.addEventListener('log', e => addLog(JSON.parse(e.data)));
+  es.addEventListener('state', e => render(JSON.parse(e.data)));
+  es.onerror = () => { setTimeout(()=>{ es.close(); connectSSE(); }, 3000); };
+}
+
+/* ---------- 操作 ---------- */
+async function startScript(){ const r = await post('/api/script/start'); toast(r.message, !r.ok); refresh(); }
+async function stopScript(){ const r = await post('/api/script/stop'); toast(r.message, !r.ok); refresh(); }
+async function pauseScript(){ const r = await post('/api/script/pause'); toast(r.message, !r.ok); refresh(); }
+
+async function toggleDim(){
+  if(dimmed){ await restoreBrightness(); return; }
+  const r = await post('/api/device/dim', {pct: 0});
+  if(r.ok){
+    dimmed = true;
+    $('btnDim').textContent = '黑屏运行中';
+    $('btnDim').style.color = 'var(--lime)';
+    $('bright').value = 0; $('brightVal').textContent = '0';
+    toast('已黑屏，脚本照常运行');
+  } else toast(r.detail || '操作失败', true);
+}
+
+async function restoreBrightness(){
+  const r = await post('/api/device/dim', {pct: 0, restore: true});
+  if(r.ok){
+    dimmed = false;
+    $('btnDim').textContent = '黑屏运行';
+    $('btnDim').style.color = '';
+    $('bright').value = r.pct; $('brightVal').textContent = r.pct;
+    toast('亮度已恢复到 ' + r.pct + '%');
+  } else toast(r.detail || '操作失败', true);
+}
+
+function onBright(v){ $('brightVal').textContent = v; }
+
+async function commitBright(v){
+  const pct = parseInt(v, 10);
+  const r = await post('/api/device/dim', {pct: pct});
+  if(r.ok && pct > 0){
+    dimmed = false;
+    $('btnDim').textContent = '黑屏运行';
+    $('btnDim').style.color = '';
+  }
+}
+
+async function toggleDnd(){
+  const r = await post('/api/device/dnd', {on: !dndOn});
+  if(r.ok){
+    dndOn = !dndOn;
+    $('btnDnd').textContent = dndOn ? '已屏蔽通知' : '屏蔽通知';
+    $('btnDnd').style.color = dndOn ? 'var(--lime)' : '';
+    toast(dndOn ? '勿扰已开，通知不再遮挡' : '勿扰已关');
+  } else toast(r.detail || '操作失败', true);
+}
+
+async function toggleMute(){
+  const r = await post('/api/device/mute', {on: !muted});
+  if(r.ok){
+    muted = !muted;
+    $('btnMute').textContent = muted ? '已静音' : '一键静音';
+    $('btnMute').style.color = muted ? 'var(--lime)' : '';
+    toast(muted ? '已静音' : '音量已恢复 ' + r.level);
+  } else toast(r.detail || '操作失败', true);
+}
+
+async function connectDevice(){
+  const h = $('addr').value.trim();
+  if(!h){ toast('请填写 IP:端口', true); return; }
+  const r = await post('/api/connect', {host: h});
+  toast(r.message, !r.ok);
+  refresh();
+}
+
+/* ---------- 点手机画面 = 远程点击 ---------- */
+$('phone').addEventListener('click', async e => {
+  if(!state || !state.device || !state.device.connected) return;
+  const rect = e.currentTarget.getBoundingClientRect();
+  const img = $('screen');
+  const iw = img.clientWidth, ih = img.clientHeight;
+  if(!iw || !ih) return;
+  const ix = rect.left + (rect.width - iw) / 2;
+  const iy = rect.top + (rect.height - ih) / 2;
+  const px = (e.clientX - ix) / iw;
+  const py = (e.clientY - iy) / ih;
+  if(px < 0 || px > 1 || py < 0 || py > 1) return;
+  const sz = (state.device.size || '').match(/(\d+)x(\d+)/);
+  if(!sz){ toast('拿不到屏幕分辨率', true); return; }
+  const x = Math.round(px * +sz[1]), y = Math.round(py * +sz[2]);
+  await fetch('/api/device/tap?x=' + x + '&y=' + y, {method:'POST'});
+  toast('点击 ' + x + ', ' + y);
+  setTimeout(refreshScreen, 300);
+});
+
+/* ---------- 画面轮询 ---------- */
+let busy = false;
+function refreshScreen(){
+  if(busy || !state || !state.device || !state.device.connected) return;
+  busy = true;
+  const img = new Image();
+  img.onload = () => { $('screen').src = img.src; busy = false; };
+  img.onerror = () => { busy = false; };
+  img.src = '/api/screen.jpg?t=' + Date.now();
+}
+function loopScreen(){
+  if(document.hidden){ setTimeout(loopScreen, 3000); return; }
+  refreshScreen();
+  setTimeout(loopScreen, 500);
+}
+
+/* ---------- 初始化 ---------- */
+async function refresh(){
+  try {
+    const d = await (await fetch('/api/status')).json();
+    render(d);
+  } catch(e) {}
+}
+
+async function initDevState(){
+  try {
+    const b = await (await fetch('/api/device/brightness')).json();
+    if(b.ok){
+      $('bright').value = b.pct;
+      $('brightVal').textContent = b.pct;
+      dndOn = !!b.dnd;
+      if(dndOn){
+        $('btnDnd').textContent = '已屏蔽通知';
+        $('btnDnd').style.color = 'var(--lime)';
+      }
+    }
+  } catch(e) {}
+}
+
+refresh();
+initDevState();
+connectSSE();
+loopScreen();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

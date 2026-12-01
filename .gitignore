@@ -1,31 +1,24 @@
-# Python
 __pycache__/
 *.py[cod]
-*$py.class
 *.egg-info/
-dist/
-build/
-*.egg
 
-# 调试图（脚本运行时自动生成）
+# 运行产物
 debug_clicks/
+stats.json
+shots/
+
+# 临时文件
+_*.png
+_*.jpg
+_*.log
+_*.err
+_*.py
 
 # 虚拟环境
 venv/
 .venv/
-env/
 
-# IDE
-.idea/
-.vscode/
-*.swp
-*.swo
-
-# 系统文件
+# 系统
 .DS_Store
 Thumbs.db
 desktop.ini
-
-# 环境变量
-.env
-.env.local
