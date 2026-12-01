@@ -10,6 +10,7 @@ shots/
 # 临时文件
 _*.png
 _*.jpg
+_*.mkv
 _*.log
 _*.err
 _*.py
@@ -22,3 +23,6 @@ venv/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 上次连接的设备地址（含内网 IP，不入库）
+last_addr.txt

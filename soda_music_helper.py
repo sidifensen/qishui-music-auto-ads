@@ -16,6 +16,8 @@ import cv2
 import numpy as np
 from rapidocr_onnxruntime import RapidOCR
 
+from live_screen import LiveScreen
+
 # ================== 配置区 ==================
 # 目标文字（按优先级：先点靠前的）
 TARGETS = ["领取奖励", "继续观看", "领取成功", "立即解锁", "明日畅听", "提前领"]
@@ -52,10 +54,19 @@ CLOSE_FAIL_LIMIT = 3           # 连续几次没找到 × 才用返回键
 CLOSE_WAIT = 1.2               # 点完 × 等弹窗关闭
 
 # ===== 其他 =====
+# 是否让 scrcpy 在启动时关掉手机屏幕（真熄屏，仍能推流）
+SCREEN_OFF_RUN = False
+
 ENABLE_RANDOM_SWIPE = False
 SWIPE_PROB = 0.12
 SAVE_CLICK_DEBUG = True
 OCR_MAX_WIDTH = 720
+
+# ===== 点击调试图的留存策略 =====
+# 原来每点一次存一张全屏 PNG，平均 1.4MB，跑一晚能攒几百 MB 还不清理。
+# 改成：存 JPG（体积约 1/10）+ 默认只保留最近 N 张。
+DEBUG_KEEP = 60          # 最多保留多少张调试图，0 表示不清理
+DEBUG_JPEG_QUALITY = 72  # 调试图压缩质量（原图仅用于排查，不需要无损）
 
 TARGET_ROI = {
     "领取奖励": {"x": (0.25, 0.75), "y": (0.35, 0.70)},
@@ -76,7 +87,8 @@ if isinstance(_override, dict):
     for _k in ("TARGETS", "OCR_SCORE", "POLL_INTERVAL", "CLICK_COOLDOWN", "MISS_LIMIT",
                "FAST_CHECK", "FAST_INTERVAL", "FULL_OCR_GAP", "TIGHT_COUNTDOWN",
                "TIGHT_INTERVAL", "SUCCESS_MAX_REPEAT", "CLOSE_FAIL_LIMIT",
-               "SAVE_CLICK_DEBUG", "FAST_GRAY", "ENABLE_BLIND_TAP"):
+               "SAVE_CLICK_DEBUG", "FAST_GRAY", "ENABLE_BLIND_TAP",
+               "DEBUG_KEEP"):
         if _k in _override:
             globals()[_k] = _override[_k]
 
@@ -144,18 +156,16 @@ def _decode_png(raw):
     return None
 
 
-# 截图超时（秒）。无线连接下 screencap 本身就要 1~2 秒，
-# 偶尔网络抖动会拖到 5 秒以上，超时就放弃这一帧，交给下一轮重试。
-SHOT_TIMEOUT = 6.0
+# ================== 设备 ==================
 _adb_serial = {"v": None}
 
 
 def _serial():
-    """拿一次设备序列号并缓存，避免每次命令都查 devices。
+    """拿设备序列号并缓存。
 
-    Android 11+ 无线调试会同时存在两条连接（mDNS 自动 + 手动 connect），
-    同一台手机会被 adb 当成两台，导致所有命令报 more than one device。
-    这里按 product+model 去重，优先取 mDNS 那条，并记住序列号后一直用它。
+    Android 11+ 无线调试会同时存在 mDNS 自动连接和手动 connect 两条连接，
+    同一台手机会被 adb 当成两台，所有命令都会报 more than one device。
+    这里去重后只取一条，且优先 mDNS。
     """
     if _adb_serial["v"]:
         return _adb_serial["v"]
@@ -167,57 +177,87 @@ def _serial():
             parts = line.strip().split()
             if len(parts) < 2 or parts[1] != "device":
                 continue
-            serial = parts[0]
             info = {}
             for p in parts[2:]:
                 if ":" in p:
                     k, v = p.split(":", 1)
                     info[k] = v
             cands.append({
-                "serial": serial,
-                "model": info.get("model", ""),
-                "product": info.get("product", ""),
-                "mdns": "_adb-tls" in serial,
+                "serial": parts[0],
+                "mdns": "_adb-tls" in parts[0],
             })
         if not cands:
             return None
-        # 同一台手机的多条连接里，优先用 mDNS 那条
         mdns = [c for c in cands if c["mdns"]]
         pick = mdns[0] if mdns else cands[0]
         _adb_serial["v"] = pick["serial"]
         return pick["serial"]
     except Exception:
-        pass
-    return None
+        return None
+
+
+# ================== 画面来源 ==================
+# 优先 scrcpy 实时流（30+ FPS，支持真熄屏），失败自动回退 adb 截图。
+_live = None
+_live_last_seq = -1
+
+
+def start_live(screen_off=False):
+    """启动实时画面源。脚本开始运行时调用一次。"""
+    global _live
+    if _live and _live.is_alive():
+        return _live
+    serial = _serial()
+    _live = LiveScreen(
+        ADB, serial=serial, screen_off=screen_off,
+        on_log=lambda m: log(f"   [影像] {m}"),
+    )
+    _live.start()
+    # 等首帧，最多 8 秒；等不到就用截图兜底
+    for _ in range(80):
+        if _live.latest() is not None:
+            log(f"✅ 实时画面就绪（{_live.mode}）")
+            return _live
+        time.sleep(0.1)
+    log("⚠️ 实时流未出帧，改用截图模式")
+    return _live
+
+
+def stop_live():
+    global _live
+    if _live:
+        _live.stop()
+        _live = None
 
 
 def screenshot():
-    """截一张图，失败返回 None。
+    """取一帧画面。
 
-    实测三条路径（无线连接，1260x2800）：
-      A. 两次独立 adb 调用（screencap 然后 cat）  平均 1800ms
-      B. 单条 sh -c 串起来（screencap && cat）    平均 954ms，稳定后 690~860ms
-    所以固定用 B：省掉一次 adb 会话建立的往返开销。
-    超时就放弃当前帧，交给下一轮重试，不拖累主循环。
+    实时流有帧就直接用（几十毫秒）；没有才退回 adb 截图。
     """
+    if _live is not None:
+        f = _live.latest()
+        if f is not None:
+            return f
+    return _shot_via_adb()
+
+
+def _shot_via_adb():
+    """兜底：单次 adb shell 串行 screencap + cat。"""
     serial = _serial()
     target = ["-s", serial] if serial else []
-
     try:
         r = subprocess.run(
             [ADB] + target + ["exec-out", "sh", "-c",
                               f"screencap -p {_REMOTE_PNG} && cat {_REMOTE_PNG}"],
-            capture_output=True, timeout=SHOT_TIMEOUT,
+            capture_output=True, timeout=8,
         )
         if r.returncode == 0:
             img = _decode_png(r.stdout)
             if img is not None:
                 return img
-    except subprocess.TimeoutExpired:
-        return None
     except Exception:
         pass
-
     return None
 
 
@@ -330,13 +370,49 @@ def save_click_debug(screen, x, y, target, seq):
         vis = screen.copy()
         cv2.drawMarker(vis, (x, y), (0, 0, 255), cv2.MARKER_CROSS, 60, 3)
         cv2.circle(vis, (x, y), 28, (0, 0, 255), 3)
+
+        # 存 JPG 而不是 PNG：这类调试图只是给人眼排查用的，
+        # 无损保存会把单张顶到 1.5MB 以上，没必要。
         path = os.path.join(
             DEBUG_DIR,
-            f"{datetime.now():%Y%m%d_%H%M%S}_{seq:04d}_{target}_{x}_{y}.png")
-        cv2.imwrite(path, vis)
+            f"{datetime.now():%Y%m%d_%H%M%S}_{seq:04d}_{target}_{x}_{y}.jpg")
+        ok, buf = cv2.imencode(
+            ".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, DEBUG_JPEG_QUALITY])
+        if not ok:
+            return None
+        with open(path, "wb") as f:
+            f.write(buf.tobytes())
+
+        prune_debug_dir()
         return path
     except Exception:
         return None
+
+
+def prune_debug_dir():
+    """只保留最近 DEBUG_KEEP 张调试图，其余按时间从旧到新删掉。
+
+    不清的话跑一晚就是几百 MB，而且越积越多。
+    """
+    if DEBUG_KEEP <= 0:
+        return
+    try:
+        files = [
+            os.path.join(DEBUG_DIR, n) for n in os.listdir(DEBUG_DIR)
+            if n.lower().endswith((".png", ".jpg", ".jpeg"))
+        ]
+    except Exception:
+        return
+
+    if len(files) <= DEBUG_KEEP:
+        return
+
+    files.sort(key=lambda p: os.path.getmtime(p))
+    for p in files[:-DEBUG_KEEP]:
+        try:
+            os.remove(p)
+        except Exception:
+            pass
 
 
 def log_click(screen, target, x, y):
@@ -516,6 +592,13 @@ def main():
     log(f"   快速通道: {'开' if FAST_CHECK else '关'}  "
         f"盲点: {'开' if ENABLE_BLIND_TAP else '关'}")
 
+    # 启动先清一次历史调试图，避免之前攒下的几百 MB 一直占着盘
+    if SAVE_CLICK_DEBUG:
+        prune_debug_dir()
+        log(f"   调试图保留最近 {DEBUG_KEEP} 张（超出自动清理）")
+
+    start_live(screen_off=SCREEN_OFF_RUN)
+
     miss_count = 0
     close_fail = 0
     success_repeat = 0
@@ -652,4 +735,7 @@ if __name__ == "__main__":
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    main()
+    try:
+        main()
+    finally:
+        stop_live()

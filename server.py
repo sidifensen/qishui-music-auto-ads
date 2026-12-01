@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -32,6 +33,7 @@ TOOLS_DIR = SCRIPT_DIR / "tools" / "platform-tools"
 BUNDLED_ADB = TOOLS_DIR / "adb.exe"
 STATS_FILE = SCRIPT_DIR / "stats.json"
 DEBUG_DIR = SCRIPT_DIR / "debug_clicks"
+LAST_ADDR_FILE = SCRIPT_DIR / "last_addr.txt"   # 记住上次连上的无线地址，避免写死在代码里
 APP_PACKAGE = "com.luna.music"
 
 ADB = str(BUNDLED_ADB) if BUNDLED_ADB.is_file() else "adb"
@@ -206,6 +208,7 @@ def device_snapshot():
         "raw_model": dev["model"],
         "brand": brand,
         "wireless": dev["wireless"],
+        "link": ("无线 " + serial) if dev["wireless"] else ("USB " + serial),
         "focus": focus,
         "size": size[-1] if size else "",
         "battery": battery,
@@ -316,6 +319,7 @@ DEFAULT_CONFIG = {
     "FAST_GRAY": True,
     "EVENT_MODE": True,
     "BLOCK_NOTIFY": True,
+    "SCREEN_OFF_RUN": False,
 }
 
 
@@ -466,6 +470,8 @@ class Runner:
         session = (time.time() - self.started_at) if (running and self.started_at) else 0
         return {
             "status": self.status,
+            "label": {"idle": "空闲", "running": "运行中",
+                      "paused": "已暂停"}.get(self.status, self.status),
             "running": running,
             "pid": self.proc.pid if running else None,
             "session_seconds": round(session),
@@ -523,6 +529,15 @@ def index():
     )
 
 
+@app.get("/favicon.ico")
+def favicon():
+    f = SCRIPT_DIR / "ui" / "favicon.ico"
+    if not f.is_file():
+        raise HTTPException(404)
+    return FileResponse(f, media_type="image/x-icon",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
 @app.get("/api/status")
 def api_status():
     runner_state = runner.state()
@@ -552,14 +567,373 @@ class ConnectBody(BaseModel):
     host: str
 
 
+class AdbCmdBody(BaseModel):
+    cmd: str = ""          # restart | reconnect | authorize
+
+
+@app.post("/api/adb/auto-connect")
+def api_auto_connect():
+    """一键连上手机。
+
+    顺序很重要：先温和地试，不行才动 adb server。
+    因为 vivo 等机型上 adb kill-server 会让手机端无线调试失效，
+    反而要重新开一次「无线调试」才能连上。
+
+    关键点：unauthorized 说明 TCP 已经通了，手机正在等用户点「允许」，
+    这时立刻返回 needs_auth，前端才好提示用户去看手机屏幕。
+    """
+    steps = []
+
+    def note(msg):
+        steps.append(msg)
+
+    def find_ready():
+        devices, _ = list_devices()
+        for d in devices:
+            if d["state"] == "device":
+                return d
+        return None
+
+    def find_unauth():
+        """原始 devices 输出里找 unauthorized —— list_devices 会把它过滤掉。"""
+        rc, out, _ = adb("devices")
+        for line in out.decode("utf-8", "replace").splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "unauthorized":
+                return parts[0]
+        return ""
+
+    def remember_addr(addr):
+        """记住这次连上的地址，下次「一键连接」优先试它。"""
+        try:
+            if ":" in addr and not addr.startswith("adb-"):
+                LAST_ADDR_FILE.write_text(addr + "\n", encoding="utf-8")
+        except Exception:
+            pass
+
+    def try_connect(addr):
+        rc, out, err = adb("connect", addr, timeout=12)
+        raw = (out + err).decode("utf-8", "replace")
+        note(f"  {addr} → {raw.strip() or '无输出'}")
+        # 握手要时间，多等几拍
+        for _ in range(4):
+            time.sleep(0.8)
+            d = find_ready()
+            if d:
+                remember_addr(d["serial"])
+                return d, ""
+            u = find_unauth()
+            if u:
+                return None, u
+        return None, ""
+
+    # ---- 1. 已经连上就直接用 ----
+    d = find_ready()
+    if d:
+        note(f"设备已连接：{d['serial']}")
+        return {"ok": True, "device": d, "devices": list_devices()[0],
+                "steps": steps, "message": "设备已连接"}
+
+    # ---- 2. 不重启 adb，先试已知地址 ----
+    note("尝试连接已知地址")
+    # 上次连过的地址记在本地文件里，不写死在代码里（避免把内网地址带进仓库）
+    known = []
+    try:
+        if LAST_ADDR_FILE.is_file():
+            for ln in LAST_ADDR_FILE.read_text(encoding="utf-8").splitlines():
+                ln = ln.strip()
+                if ln and ":" in ln:
+                    known.append(ln)
+    except Exception:
+        pass
+
+    # 再从 adb 当前的连接记录里补
+    rc, out, _ = adb("devices", "-l")
+    for line in out.decode("utf-8", "replace").splitlines()[1:]:
+        parts = line.split()
+        if parts and ":" in parts[0]:
+            if parts[0] not in known:
+                known.append(parts[0])
+
+    for addr in known:
+        note(f"连接 {addr}")
+        d, unauth = try_connect(addr)
+        if d:
+            note("连接成功")
+            return {"ok": True, "device": d, "devices": list_devices()[0],
+                    "steps": steps, "message": f"已连接 {d['serial']}"}
+        if unauth:
+            note("TCP 已通，但手机还没点「允许」")
+            return {"ok": False, "needs_auth": True, "serial": unauth,
+                    "steps": steps, "devices": list_devices()[0],
+                    "message": "已连上手机，请在手机屏幕上点「允许 USB 调试」"}
+
+    # ---- 3. mDNS 发现 ----
+    note("扫描局域网无线调试服务")
+    targets = []
+    rc, out, _ = adb("mdns", "services", timeout=10)
+    for line in out.decode("utf-8", "replace").splitlines():
+        if "_adb-tls-connect" in line or "_adb._tcp" in line:
+            parts = line.split()
+            if parts and ":" in parts[-1]:
+                addr = parts[-1]
+                if addr not in targets and addr not in known:
+                    targets.append(addr)
+    if targets:
+        note(f"发现 {len(targets)} 个服务")
+
+    for addr in targets:
+        note(f"连接 {addr}")
+        d, unauth = try_connect(addr)
+        if d:
+            note("连接成功")
+            return {"ok": True, "device": d, "devices": list_devices()[0],
+                    "steps": steps, "message": f"已连接 {d['serial']}"}
+        if unauth:
+            note("TCP 已通，但手机还没点「允许」")
+            return {"ok": False, "needs_auth": True, "serial": unauth,
+                    "steps": steps, "devices": list_devices()[0],
+                    "message": "已连上手机，请在手机屏幕上点「允许 USB 调试」"}
+
+    # ---- 4. 最后才重启 adb（有副作用，放最后）----
+    note("以上都失败，重启 adb 再试一次")
+    adb("kill-server", timeout=10)
+    time.sleep(1.5)
+    adb("start-server", timeout=15)
+    time.sleep(3)
+
+    d = find_ready()
+    if d:
+        return {"ok": True, "device": d, "devices": list_devices()[0],
+                "steps": steps, "message": "设备已连接"}
+
+    # mDNS 再扫一次
+    rc, out, _ = adb("mdns", "services", timeout=10)
+    for line in out.decode("utf-8", "replace").splitlines():
+        if "_adb-tls-connect" in line or "_adb._tcp" in line:
+            parts = line.split()
+            if parts and ":" in parts[-1]:
+                d, unauth = try_connect(parts[-1])
+                if d:
+                    steps.append("adb 重启后连接成功")
+                    return {"ok": True, "device": d, "devices": list_devices()[0],
+                            "steps": steps, "message": f"已连接 {d['serial']}"}
+                if unauth:
+                    steps.append("adb 重启后 TCP 已通，等待手机授权")
+                    return {"ok": False, "needs_auth": True, "serial": unauth,
+                            "steps": steps, "devices": list_devices()[0],
+                            "message": "已连上手机，请在手机屏幕上点「允许 USB 调试」"}
+
+    # ---- 结论 ----
+    devices, _ = list_devices()
+    unauth = [x for x in devices if x["state"] == "unauthorized"]
+    if unauth:
+        note("设备已连上但未授权")
+        return {"ok": False, "devices": devices, "steps": steps,
+                "needs_auth": True,
+                "message": "请在手机屏幕上点「允许调试」"}
+    return {"ok": False, "devices": devices, "steps": steps,
+            "message": "没找到设备。请确认：手机已开无线调试、与电脑同一 WiFi"}
+
+
+
+class PairBody(BaseModel):
+    host: str            # 配对用的 IP:端口（手机「使用配对码配对设备」页面显示）
+    code: str            # 六位配对码
+
+
+@app.post("/api/adb/pair")
+def api_adb_pair(body: PairBody):
+    """无线调试配对。
+
+    Android 11+ 的无线调试必须先配对才能连接：
+      手机 → 开发者选项 → 无线调试 → 使用配对码配对设备
+      拿到 IP:端口 和 六位配对码，填到界面里。
+    配对成功后再用主页面显示的端口 connect。
+    """
+    host = body.host.strip()
+    code = body.code.strip()
+    if not host or not code:
+        return {"ok": False, "message": "请填写配对地址和配对码"}
+
+    # adb pair 是交互式命令，需要把配对码喂给 stdin
+    try:
+        r = subprocess.run(
+            [ADB, "pair", host, code],
+            capture_output=True, text=True, timeout=30,
+        )
+        out = (r.stdout or "") + (r.stderr or "")
+        out = out.strip()
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "message": "配对超时，检查地址和配对码"}
+    except Exception as e:
+        return {"ok": False, "message": f"配对出错: {e}"}
+
+    ok = "Successfully paired" in out
+    if not ok and "error" in out.lower():
+        return {"ok": False, "message": out}
+
+    # 配对成功后，试着用常见端口连一次
+    ip = host.split(":")[0]
+    connected = False
+    for port in ("5555",):
+        rc, o, e = adb("connect", f"{ip}:{port}", timeout=15)
+        msg = ((o or b"") + (e or b"")).decode("utf-8", "replace")
+        if "connected" in msg:
+            connected = True
+            break
+
+    devices, _ = list_devices()
+    return {
+        "ok": ok,
+        "message": out or ("配对成功" if ok else "配对失败"),
+        "auto_connected": connected,
+        "devices": devices,
+    }
+
+
+@app.post("/api/adb/restart")
+def api_adb_restart():
+    """重启 adb server。设备显示 offline 或连不上时用。"""
+    adb("kill-server", timeout=10)
+    time.sleep(1.5)
+    adb("start-server", timeout=15)
+    time.sleep(2)
+    devices, _ = list_devices()
+    return {"ok": True, "devices": devices,
+            "message": f"adb 已重启，当前 {len(devices)} 台设备"}
+
+
+@app.post("/api/adb/reconnect")
+def api_adb_reconnect():
+    """断开所有连接后重新扫描，并把 mDNS 和服务端的无线连接都试一遍。"""
+    adb("disconnect", timeout=10) if False else None
+    # 断开所有无线连接
+    rc, out, _ = adb("devices", "-l")
+    for line in out.decode("utf-8", "replace").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 1 and ":" in parts[0]:
+            adb("disconnect", parts[0], timeout=8)
+
+    adb("kill-server", timeout=10)
+    time.sleep(1.5)
+    adb("start-server", timeout=15)
+    time.sleep(3)
+
+    devices, _ = list_devices()
+    return {"ok": True, "devices": devices,
+            "message": f"已重新扫描，当前 {len(devices)} 台设备"}
+
+
+@app.post("/api/adb/revoke-tip")
+def api_adb_revoke_tip():
+    """返回「如何重新授权」的说明文本，供界面展示。"""
+    return {
+        "ok": True,
+        "steps": [
+            "1. 先看手机屏幕，是否弹出「是否允许 USB 调试」",
+            "2. 弹了：勾选「一直允许使用这台计算机进行调试」，点「允许」",
+            "3. 没弹窗：点下面「让手机重新弹授权框」，等手机屏幕再弹一次",
+            "4. 还是没弹：开发者选项 → 点「撤销 USB 调试授权」，再点上面的按钮",
+            "5. 无线调试下无效：关掉「无线调试」重开一次，拿到新的端口再连",
+            "6. 最后回到本页点「一键连接」",
+        ],
+    }
+
+
+@app.post("/api/adb/reauth")
+def api_adb_reauth():
+    """让手机重新弹「允许 USB 调试」授权框。
+
+    不弹窗的根因：手机 adb_keys 里已经存着这台电脑的公钥，adbd 认为
+    授权状态已知，就不再弹框，而是直接用旧 key 握手 —— 一旦本地
+    adbkey 被换过（重装 SDK / 别的版本 adb 生成过新 key），握手就对不上，
+    表现成 unauthorized 但手机一声不响。
+
+    做法：备份并换掉本地 adbkey → 重启 adb server → 重新 connect。
+    手机看到一个陌生公钥，就会弹出授权框。
+    """
+    key = Path.home() / ".android" / "adbkey"
+    pub = Path.home() / ".android" / "adbkey.pub"
+    steps = []
+
+    try:
+        adb("kill-server", timeout=10)
+        time.sleep(1.0)
+
+        # 备份旧 key，方便回滚
+        if key.is_file():
+            bak = key.with_suffix(".key.bak")
+            shutil.copy2(key, bak)
+            steps.append(f"已备份旧 adbkey → {bak.name}")
+            key.unlink()
+            pub.unlink(missing_ok=True)
+            steps.append("已移除旧 adbkey，下次连接会用新 key")
+
+        adb("start-server", timeout=15)      # 这一步会生成新的 adbkey
+        time.sleep(2.5)
+
+        # 重新连现在手上的无线地址
+        targets = []
+        rc, out, _ = adb("mdns", "services", timeout=10)
+        for line in out.decode("utf-8", "replace").splitlines():
+            if "_adb._tcp" in line or "_adb-tls-connect" in line:
+                parts = line.split()
+                if parts and ":" in parts[-1]:
+                    targets.append(parts[-1])
+
+        for addr in targets[:3]:
+            rc, o, e = adb("connect", addr, timeout=12)
+            steps.append(f"重连 {addr}：{(o + e).decode('utf-8', 'replace').strip()}")
+
+    except Exception as e:
+        return {"ok": False, "steps": steps, "message": f"操作出错：{e}"}
+
+    time.sleep(1.5)
+    rc, out, _ = adb("devices")
+    raw = out.decode("utf-8", "replace")
+    if "unauthorized" in raw:
+        return {"ok": True, "steps": steps,
+                "message": "新密钥已发到手机，请立刻看手机屏幕点「允许」"}
+    if re.search(r"\sdevice\s*$", raw, re.M):
+        return {"ok": True, "steps": steps, "message": "已经连上，无需再授权"}
+
+    return {"ok": False, "steps": steps,
+            "message": "换 key 后仍没连上，试试关掉手机的「无线调试」再打开"} 
+
+
+
 @app.post("/api/connect")
 def api_connect(body: ConnectBody):
     host = body.host.strip()
     if not host:
-        raise HTTPException(400, "请填写 IP:端口")
+        return {"ok": False, "message": "请填写 IP:端口"}
     rc, out, err = adb("connect", host, timeout=15)
     msg = (out + err).decode("utf-8", "replace").strip()
-    return {"ok": rc == 0 and "connected" in msg, "message": msg}
+
+    # adb connect 的返回不总是可靠，以 devices 列表为准
+    time.sleep(1)
+    devices, _ = list_devices()
+    state = ""
+    for d in devices:
+        if d["serial"] == host or host in d["serial"]:
+            state = d["state"]
+            break
+
+    if state == "device":
+        try:
+            LAST_ADDR_FILE.write_text(host + "\n", encoding="utf-8")
+        except Exception:
+            pass
+        return {"ok": True, "message": f"已连接 {host}", "state": state}
+    if state == "unauthorized":
+        return {"ok": False, "state": state,
+                "message": "已连上但未授权，请在手机上点「允许」后重试"}
+    if state == "offline":
+        return {"ok": False, "state": state,
+                "message": "连接已建立但设备离线，试试「重启 adb」"}
+    return {"ok": False, "message": msg or "连接失败，检查 IP 和端口",
+            "state": state}
 
 
 @app.post("/api/disconnect")
@@ -587,28 +961,151 @@ def api_wake():
     return {"ok": True}
 
 
+# ---------------- 假熄屏（屏幕黑掉，系统照常在跑）----------------
+# vivo 上 svc display off / cmd power set-display-state 都不生效，
+# 唯一稳的方式是 scrcpy 的 --turn-screen-off：它把显示关掉但保持
+# 系统 Awake，触摸坐标依然有效，脚本能继续点。
+# 代价是必须让 scrcpy 常驻，它一退出屏幕就自动亮回去。
+_scrcpy_proc = {"proc": None, "serial": ""}
+
+
+def _scrcpy_exe():
+    for p in (TOOLS_DIR.parent / "scrcpy" / "scrcpy.exe",
+              SCRIPT_DIR / "scrcpy" / "scrcpy.exe",
+              SCRIPT_DIR / "scrcpy.exe"):
+        if p.is_file():
+            return str(p)
+    return ""
+
+
+def _kill_scrcpy():
+    """只杀我们自己起的那个，别误伤用户手动开的 scrcpy。"""
+    proc = _scrcpy_proc["proc"]
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    _scrcpy_proc["proc"] = None
+
+
 @app.post("/api/device/screen-off")
 def api_screen_off():
-    """息屏运行：关掉屏幕后脚本仍能工作（screencap 在息屏时返回黑图，
-    所以这里只关显示，不动 CPU/网络，并保持 App 在前台）。"""
+    """假熄屏：屏幕黑掉，但系统保持 Awake，脚本照常跑。
+
+    用 scrcpy --turn-screen-off 实现，并且不传 --stay-awake
+    （那个参数反而会让屏幕一直亮着）。scrcpy 需要常驻，退出屏幕就亮。
+    """
     dev = pick_device()
     if not dev:
         raise HTTPException(503, "没有可用设备")
-    # 先唤醒确保不是脏状态，再关屏
-    adb("-s", dev["serial"], "shell", "input", "keyevent", "KEYCODE_WAKEUP")
-    adb("-s", dev["serial"], "shell", "input", "keyevent", "KEYCODE_SLEEP")
-    return {"ok": True}
+    serial = dev["serial"]
+
+    exe = _scrcpy_exe()
+    if not exe:
+        return {"ok": False, "screen_off": False,
+                "message": "没找到 scrcpy.exe，请确认 tools/scrcpy/ 目录存在"}
+
+    # 亮度先归位，别把用户原始亮度弄丢
+    if _saved_brightness["value"] is not None:
+        set_brightness(serial, _saved_brightness["value"])
+        _saved_brightness["value"] = None
+
+    # 启动（或复用）常驻 scrcpy，让它把屏幕关掉
+    def _spawn():
+        # 必须让 scrcpy 真的建起视频流（--record），否则它判定
+        # 「video disabled」，--turn-screen-off 直接被跳过，屏幕不会变黑。
+        rec = str(SCRIPT_DIR / "_screen_off.mkv")
+        return subprocess.Popen(
+            [exe, "--serial", serial,
+             "--no-window",
+             "--record=" + rec,
+             "--record-format=mkv",
+             "--max-fps=5",                 # 只维持流，不抢脚本性能
+             "--video-bit-rate=1M",
+             "--turn-screen-off",           # 背光压到近 0，屏幕看起来黑掉
+             "--no-audio"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    proc = _scrcpy_proc["proc"]
+    already = proc and proc.poll() is None and _scrcpy_proc["serial"] == serial
+    if not already:
+        _kill_scrcpy()
+        try:
+            _scrcpy_proc["proc"] = _spawn()
+            _scrcpy_proc["serial"] = serial
+        except Exception as e:
+            return {"ok": False, "screen_off": False,
+                    "message": u"启动 scrcpy 失败：" + str(e)}
+
+    got = False
+    for attempt in range(2):
+        for _ in range(16):
+            time.sleep(1.0)
+            cur = _scrcpy_proc["proc"]
+            if cur is not None and cur.poll() is not None:
+                break                       # 进程已退出，别再傻等
+            if display_is_off(serial)["off"]:
+                got = True
+                break
+        if got:
+            break
+        # 第一次没成功：重启一次再等（首次握手偶尔失败）
+        if attempt == 0:
+            _kill_scrcpy()
+            time.sleep(1.5)
+            try:
+                _scrcpy_proc["proc"] = _spawn()
+                _scrcpy_proc["serial"] = serial
+            except Exception:
+                break
+
+    runner.config["SCREEN_OFF_RUN"] = True
+
+    # 熄屏是渐进的（背光要拉下来），返回前再确认一次真实值
+    st = display_is_off(serial)
+    if not st["off"]:
+        for _ in range(10):
+            time.sleep(0.6)
+            st = display_is_off(serial)
+            if st["off"]:
+                break
+
+    ok = st["off"]
+    msg = u"屏幕已关闭，系统仍在运行" if ok else u"熄屏未生效，请再点一次"
+    return {"ok": ok, "screen_off": ok, "message": msg, **st}
 
 
 @app.post("/api/device/screen-on")
 def api_screen_on():
+    """点亮屏幕：停掉 scrcpy，屏幕自己就亮回来；再补一次 WAKEUP 兜底。"""
     dev = pick_device()
     if not dev:
         raise HTTPException(503, "没有可用设备")
-    adb("-s", dev["serial"], "shell", "input", "keyevent", "KEYCODE_WAKEUP")
-    # 部分机型唤醒后停在锁屏，上滑一下
-    adb("-s", dev["serial"], "shell", "input", "keyevent", "KEYCODE_MENU")
-    return {"ok": True}
+    serial = dev["serial"]
+
+    runner.config["SCREEN_OFF_RUN"] = False
+    _kill_scrcpy()          # scrcpy 一退，--turn-screen-off 的效果就撤销，屏自动亮
+    time.sleep(1.2)
+
+    adb("-s", serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP")
+
+    # 背光是慢慢拉回来的，等它真的亮到位再返回，
+    # 否则前端会看到 0.005 这种中间值，以为还没亮。
+    st = display_is_off(serial)
+    for _ in range(16):
+        if st.get("brightness", 0) >= 0.1:
+            break
+        time.sleep(0.6)
+        st = display_is_off(serial)
+
+    return {"ok": True, "screen_off": st["off"], "message": u"屏幕已点亮", **st}
 
 
 _saved_brightness = {"value": None}   # 调暗前记住的原始亮度
@@ -673,12 +1170,65 @@ def set_brightness(serial, level):
         "screen_brightness", str(lv))
 
 
+def display_is_off(serial):
+    """真实判断屏幕现在是不是「黑掉但系统还在跑」。
+
+    vivo 上 scrcpy --turn-screen-off 的做法是把背光压到接近 0，
+    Display State 仍是 ON —— 所以不能拿 mScreenState 当判据，
+    要看 dumpsys display 里的 Display Brightness 实际值。
+
+    判定：
+      - 亮度 <= 0.02  → 视为已熄屏（黑掉）
+      - mWakefulness 仍是 Awake → 系统没睡，脚本能继续跑
+    """
+    rc, out, _ = adb("-s", serial, "shell", "dumpsys", "display")
+    txt = out.decode("utf-8", "replace")
+
+    # 注意：dumpsys display 里会同时出现多个 Display Brightness
+    # （前一个是设备面板值，熄屏后仍保持原值；后面才是实际生效值），
+    # 必须取最后一个，取第一个永远是亮的，判断会全错。
+    vals = re.findall(r"Display Brightness=([0-9.eE+-]+)", txt)
+    bright = -1.0
+    if vals:
+        try:
+            bright = float(vals[-1])
+        except ValueError:
+            bright = -1.0
+
+    ms = re.search(r"Display State=(\w+)", txt)
+    state = ms.group(1) if ms else ""
+
+    rc2, out2, _ = adb("-s", serial, "shell", "dumpsys", "power")
+    mw = re.search(r"mWakefulness=(\w+)", out2.decode("utf-8", "replace"))
+    wake = mw.group(1) if mw else ""
+
+    return {
+        "off": bright >= 0 and bright <= 0.02,
+        "brightness": bright,
+        "screen_state": state,
+        "awake": wake == "Awake",
+        "wakefulness": wake,
+    }
+
+
+@app.get("/api/device/screen")
+def api_screen_state():
+    """给前端同步熄屏按钮的真实状态（刷新页面后也能对上）。"""
+    dev = pick_device()
+    if not dev:
+        return {"ok": False, "screen_off": False}
+    st = display_is_off(dev["serial"])
+    return {"ok": True, "screen_off": st["off"], **st}
+
+
 @app.get("/api/device/brightness")
 def api_brightness_get():
     dev = pick_device()
     if not dev:
-        return {"ok": False, "pct": 50, "level": None, "saved": None, "dnd": False}
+        return {"ok": False, "pct": 50, "level": None, "saved": None,
+                "dnd": False, "screen_off": False}
     raw = get_brightness(dev["serial"])
+    st = display_is_off(dev["serial"])
     return {
         "ok": True,
         "level": raw,
@@ -687,20 +1237,23 @@ def api_brightness_get():
         "min": BRIGHT_MIN,
         "max": BRIGHT_MAX,
         "dnd": _saved_dnd["on"],
+        "screen_off": st["off"],
     }
 
 
 class DimBody(BaseModel):
-    pct: int = 50          # 0~100 界面百分比
-    restore: bool = False
+    pct: int = 50              # 0~100 界面百分比
+    restore: bool = False      # 恢复到调暗前的亮度
+    brightness_only: bool = False   # 只调亮度，不动熄屏开关
 
 
 @app.post("/api/device/dim")
 def api_dim(body: DimBody):
-    """按百分比调亮度。
+    """黑屏运行。真熄屏靠 scrcpy --turn-screen-off 实现。
 
-    pct=0 即「黑屏运行」（映射到实测最暗的 16，而不是会被系统忽略的 0）。
-    restore=True 时还原到调暗前记住的原始值。
+    真熄屏需要 scrcpy 参与推流，所以这里只记录一个开关，
+    脚本下次启动时由 live_screen 传给 scrcpy。
+    同时把屏幕亮度调到最低，作为脚本未运行时的补充。
     """
     dev = pick_device()
     if not dev:
@@ -708,33 +1261,35 @@ def api_dim(body: DimBody):
     serial = dev["serial"]
 
     if body.restore:
+        runner.config["SCREEN_OFF_RUN"] = False
         target = _saved_brightness["value"]
         if target is None:
             target = get_brightness(serial) or 128
         set_brightness(serial, target)
         _saved_brightness["value"] = None
-        return {"ok": True, "level": target, "pct": level_to_pct(target), "restored": True}
+        return {"ok": True, "level": target,
+                "pct": level_to_pct(target), "restored": True}
 
     lv = pct_to_level(body.pct)
-
-    # 调到很暗之前，先记住原亮度，供「恢复亮度」还原
     if body.pct <= 15 and _saved_brightness["value"] is None:
         _saved_brightness["value"] = get_brightness(serial) or 128
-
     set_brightness(serial, lv)
-    # 延迟一拍确认，没生效就再补一次
-    time.sleep(0.25)
-    if get_brightness(serial) != lv:
-        set_brightness(serial, lv)
-        time.sleep(0.15)
-
     if body.pct > 15:
         _saved_brightness["value"] = None
-    return {"ok": True, "level": lv, "pct": body.pct,
-            "actual": get_brightness(serial)}
 
+    # brightness_only=True 时只动亮度，不改熄屏开关
+    # 否则同时把 SCREEN_OFF_RUN 打开，供脚本下次启动时交给 scrcpy
+    if not body.brightness_only:
+        runner.config["SCREEN_OFF_RUN"] = body.pct <= 15
+
+    return {"ok": True, "level": lv, "pct": body.pct,
+            "screen_off": runner.config.get("SCREEN_OFF_RUN", False)}
 
 class MuteBody(BaseModel):
+    on: bool = True
+
+
+class DndBody(BaseModel):
     on: bool = True
 
 
@@ -744,15 +1299,13 @@ _saved_volume = {"music": None, "muted": False}
 def get_volume(serial):
     """读媒体音量。settings 里的 volume_music 最可靠。"""
     rc, out, _ = adb("-s", serial, "shell", "settings", "get", "system", "volume_music")
-    txt = out.decode("utf-8", "replace").strip()
     try:
-        return int(txt)
+        return int(out.decode("utf-8", "replace").strip())
     except Exception:
         return 8
 
 
 def set_volume(serial, level):
-    """设媒体音量并写回 settings（两条路一起走，确保生效）。"""
     lv = max(0, min(15, int(level)))
     adb("-s", serial, "shell", "cmd", "media_session", "volume",
         "--stream", "3", "--set", str(lv))
@@ -888,6 +1441,46 @@ def api_logs(limit: int = 200):
     return {"logs": list(runner.logs)[-limit:]}
 
 
+@app.post("/api/logs/clear")
+def api_logs_clear():
+    """清空内存里的运行日志（保留进程本身）。"""
+    n = len(runner.logs)
+    runner.logs.clear()
+    return {"ok": True, "cleared": n, "message": f"已清空 {n} 条日志"}
+
+
+@app.get("/api/debug/stats")
+def api_debug_stats():
+    """看一下调试图占了多少空间。"""
+    if not DEBUG_DIR.is_dir():
+        return {"ok": True, "count": 0, "bytes": 0, "mb": 0}
+    files = [p for p in DEBUG_DIR.iterdir()
+             if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg")]
+    total = sum(p.stat().st_size for p in files)
+    return {"ok": True, "count": len(files), "bytes": total,
+            "mb": round(total / 1048576, 1)}
+
+
+@app.post("/api/debug/clear")
+def api_debug_clear():
+    """删掉 debug_clicks 下的所有调试图。
+
+    这些图只在排查漏点/错点时有用，跑久了会堆到几百 MB。
+    """
+    if not DEBUG_DIR.is_dir():
+        return {"ok": True, "removed": 0, "message": "没有调试图"}
+    removed = 0
+    for p in DEBUG_DIR.iterdir():
+        if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg"):
+            try:
+                p.unlink()
+                removed += 1
+            except Exception:
+                pass
+    return {"ok": True, "removed": removed,
+            "message": f"已删除 {removed} 张调试图"}
+
+
 @app.get("/api/stats/reset")
 def api_stats_reset():
     stats.counts = {}
@@ -899,36 +1492,121 @@ def api_stats_reset():
 
 @app.get("/api/stream")
 async def api_stream(request: Request):
-    """SSE：日志 + 关键状态增量推送。"""
+    """SSE：日志 + 状态推送。
+
+    浏览器刷新或关闭标签时连接会突然断开，Windows 上 asyncio 的
+    proactor 传输层在清理阶段会抛 ConnectionResetError，
+    这个异常发生在事件循环回调里、拿不到，只能靠全局处理器吞掉。
+    这里用 try/except 包住生成器，尽量减少触发。
+    """
 
     async def gen():
         last_log = 0
         tick = 0
-        while True:
-            if await request.is_disconnected():
-                break
-            logs = list(runner.logs)
-            if len(logs) > last_log:
-                for item in logs[last_log:]:
-                    yield f"event: log\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
-                last_log = len(logs)
-            tick += 1
-            if tick % 10 == 0:
-                rs = runner.state()
-                payload = {
-                    "runner": rs,
-                    "stats": stats.snapshot(rs["session_seconds"]),
-                    "device": device_snapshot(),
-                }
-                yield f"event: state\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
-            await asyncio.sleep(0.3)
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
 
-    return StreamingResponse(gen(), media_type="text/event-stream")
+                logs = list(runner.logs)
+                if len(logs) > last_log:
+                    for item in logs[last_log:]:
+                        yield (f"event: log\ndata: "
+                               f"{json.dumps(item, ensure_ascii=False)}\n\n")
+                    last_log = len(logs)
+
+                tick += 1
+                if tick % 10 == 0:
+                    rs = runner.state()
+                    payload = {
+                        "runner": rs,
+                        "stats": stats.snapshot(rs["session_seconds"]),
+                        "device": device_snapshot(),
+                    }
+                    yield (f"event: state\ndata: "
+                           f"{json.dumps(payload, ensure_ascii=False)}\n\n")
+
+                await asyncio.sleep(0.3)
+        except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError):
+            # 客户端断开，正常结束
+            return
+        except Exception:
+            return
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _cleanup_on_exit():
+    """服务退出时清理所有子进程。
+
+    直接关掉启动窗口时，server 会被强杀，脚本和 scrcpy 就变成
+    孤儿进程留在后台占着手机。这里做兜底清理。
+    """
+    # 停脚本
+    try:
+        if runner.proc and runner.proc.poll() is None:
+            runner.proc.terminate()
+            try:
+                runner.proc.wait(timeout=3)
+            except Exception:
+                runner.proc.kill()
+    except Exception:
+        pass
+
+    # 停 scrcpy（按名字杀，防止漏网）
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/IM", "scrcpy.exe"],
+                           capture_output=True, timeout=5)
+    except Exception:
+        pass
+
+    # 恢复勿扰
+    try:
+        if _saved_dnd["on"]:
+            dev = pick_device()
+            if dev:
+                adb("-s", dev["serial"], "shell", "cmd",
+                    "notification", "set_dnd", "off")
+            _saved_dnd["on"] = False
+    except Exception:
+        pass
+
+
+def _silence_connection_reset(loop, context):
+    """屏蔽客户端断开时的 ConnectionResetError。
+
+    Windows 的 asyncio proactor 在 socket 已被对端关闭时调用
+    shutdown() 会抛这个异常，属于已知噪音，不影响功能。
+    """
+    exc = context.get("exception")
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return
+    msg = context.get("message", "")
+    if "connection_lost" in msg or "ConnectionResetError" in str(exc):
+        return
+    loop.default_exception_handler(context)
 
 
 def main():
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=7788, log_level="warning")
+
+    # 创建事件循环并装上异常过滤器，再交给 uvicorn
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(_silence_connection_reset)
+    asyncio.set_event_loop(loop)
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=7788, log_level="warning")
+    server = uvicorn.Server(config)
+
+    try:
+        loop.run_until_complete(server.serve())
+    finally:
+        _cleanup_on_exit()
 
 
 if __name__ == "__main__":

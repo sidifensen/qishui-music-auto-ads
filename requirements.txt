@@ -1,14 +1,19 @@
-# ===== 前置依赖：ADB (Android Debug Bridge) =====
-# 方式一（推荐，轻量）：
-#   1. 下载 Windows 版 zip: https://developer.android.com/tools/releases/platform-tools
-#   2. 解压到固定目录，比如 C:\platform-tools\
-#   3. 把 C:\platform-tools 加到系统环境变量 PATH
-#   4. 手机开 USB 调试（设置 → 开发者选项 → USB 调试），数据线连电脑
-#   5. 终端运行 `adb devices`，能看到设备序列号就 OK 了
-# 方式二：已装 Android Studio 则 adb 在 Android\Sdk\platform-tools\，把该路径加到 PATH 即可
-# 备注：脚本已自带 adb 在 tools\platform-tools\，未配 PATH 也能自动找到
-# =============================================
+# ===== 依赖说明 =====
+# 本项目已内置 adb（tools/platform-tools）和 scrcpy（tools/scrcpy），
+# 不需要额外安装任何 Android 工具，git clone 后装完下面的 Python 包即可运行。
+# =====
 
+# 核心
 opencv-python
 numpy
 rapidocr-onnxruntime
+
+# Web 控制台
+fastapi
+uvicorn
+pydantic
+
+# 实时画面（scrcpy 推流解码）
+# pywin32 用于 Windows 命名管道，av 用于解 H.264
+pywin32; sys_platform == "win32"
+av
