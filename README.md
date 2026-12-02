@@ -1,4 +1,4 @@
-﻿# Soda Music Helper · 汽水音乐自动领取（网页版）
+# Soda Music Helper · 汽水音乐自动领取（网页版）
 
 > 汽水音乐自动免费看广告的工具 —— **网页版控制台**，经过多重优化。
 
@@ -106,8 +106,6 @@ soda-music-helper/
 
 底层是 `scrcpy --turn-screen-off`：把背光压到接近 0，同时保持 `mWakefulness=Awake`，
 所以触摸坐标依然有效。再点一下就会亮回来。
-
-![熄屏运行状态](docs/images/ui-screenoff.png)
 
 > 注意：假熄屏期间 scrcpy 需要常驻。如果手动关掉 scrcpy 进程，屏幕会立刻亮回来。
 
