@@ -320,6 +320,7 @@ DEFAULT_CONFIG = {
     "EVENT_MODE": True,
     "BLOCK_NOTIFY": True,
     "SCREEN_OFF_RUN": False,
+    "AUTO_ENTER_AD": True,      # 自动点开「免费听」入口，不用手动开广告
 }
 
 

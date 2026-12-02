@@ -19,6 +19,9 @@ from rapidocr_onnxruntime import RapidOCR
 from live_screen import LiveScreen
 
 # ================== 配置区 ==================
+# 汽水音乐的包名
+APP_PACKAGE = "com.luna.music"
+
 # 目标文字（按优先级：先点靠前的）
 TARGETS = ["领取奖励", "继续观看", "领取成功", "立即解锁", "明日畅听", "提前领"]
 OCR_SCORE = 0.5                # 置信度下限
@@ -52,6 +55,20 @@ BLIND_SETTLE = 0.35            # 盲点后等多久再截图验证
 # ===== 直播弹窗：点右上角 × 关掉 =====
 CLOSE_FAIL_LIMIT = 3           # 连续几次没找到 × 才用返回键
 CLOSE_WAIT = 1.2               # 点完 × 等弹窗关闭
+
+# ===== 自动入口：进 App 后自己点开「免费听」，不用手动开广告 =====
+# 歌曲播放页右下角有个「免费听29天」胶囊，点它才会进激励广告流程。
+# 脚本进来后如果一直停在播放页找不到目标，就会主动去点这个入口。
+AUTO_ENTER_AD = True
+# 入口按钮要匹配的文字（「免费听29天」「免费听30天」都算）
+AD_ENTRY_KEYS = ("免费听", "免费享")
+# 找不到入口时，隔多久再试一次点入口
+AD_ENTRY_RETRY = 6.0
+# 连续未命中多少次才开始点入口（避免广告播放期间误触）
+AD_ENTRY_AFTER_MISS = 8
+# OCR 认不出入口时的兜底坐标（实测 vivo X100 1260x2800 上就是这儿）
+# 关闭它可设为 None，只用 OCR 定位。
+AD_ENTRY_BLIND = (0.750, 0.816)
 
 # ===== 其他 =====
 # 是否让 scrcpy 在启动时关掉手机屏幕（真熄屏，仍能推流）
@@ -88,7 +105,8 @@ if isinstance(_override, dict):
                "FAST_CHECK", "FAST_INTERVAL", "FULL_OCR_GAP", "TIGHT_COUNTDOWN",
                "TIGHT_INTERVAL", "SUCCESS_MAX_REPEAT", "CLOSE_FAIL_LIMIT",
                "SAVE_CLICK_DEBUG", "FAST_GRAY", "ENABLE_BLIND_TAP",
-               "DEBUG_KEEP"):
+               "DEBUG_KEEP", "AUTO_ENTER_AD", "AD_ENTRY_RETRY",
+               "AD_ENTRY_AFTER_MISS"):
         if _k in _override:
             globals()[_k] = _override[_k]
 
@@ -583,6 +601,89 @@ def blind_tap_success(sw, sh):
     return x, y
 
 
+def is_ad_entry_text(text):
+    """判断一段 OCR 文字是不是「免费听」入口。
+
+    实测页面上的形态有：
+        免费听29天 / 免费听30天 / 免费听 / 免费享30天
+    OCR 偶尔会把「听」认成形近字，所以再兜几个常见误识别。
+    """
+    t = normalize_text(text)
+    if not t:
+        return False
+    for k in AD_ENTRY_KEYS:
+        if k in t:
+            return True
+    # 形近 / 残缺兜底：「免费X」且长度不长，大概率就是这个胶囊
+    if "免费" in t and len(t) <= 8:
+        return True
+    return False
+
+
+def find_ad_entry(items, sw=None, sh=None):
+    """在 OCR 结果里找「免费听」入口胶囊。
+
+    歌曲播放页右下角显示「免费听29天」，点它才进激励广告流程。
+    返回 (x, y, 命中文字) 或 None。
+
+    打分规则：优先页面下半部（入口固定在歌曲信息那一行）、
+    再优先靠右（右下角），最后看 OCR 置信度。
+    """
+    best = None
+    for it in items:
+        if not is_ad_entry_text(it[0]):
+            continue
+        x, y = it[2], it[3]
+        # 位置权重：下半屏 + 靠右 得高分
+        pos = 0.0
+        if sh:
+            pos += (y / float(sh)) * 2.0
+        if sw:
+            pos += (x / float(sw))
+        score = (pos, it[1])
+        if best is None or score > best[0]:
+            best = (score, it)
+
+    if best is None:
+        return None
+    it = best[1]
+    return int(round(it[2])), int(round(it[3])), it[0]
+
+
+def enter_ad(screen, items, allow_blind=False):
+    """点开「免费听」入口。成功返回 True。
+
+    allow_blind=True 时，OCR 认不出就按实测坐标直接点，
+    保证无论如何都能进广告（手机横竖屏/字号一致时位置是固定的）。
+    """
+    sh, sw = screen.shape[:2]
+
+    hit = find_ad_entry(items, sw, sh)
+    if hit:
+        x, y, txt = hit
+        log_click(screen, "免费听入口", x, y)
+        log(f"🎬 自动点开「{txt}」进入广告")
+        tap(x, y)
+        return True
+
+    if allow_blind and AD_ENTRY_BLIND:
+        bx, by = AD_ENTRY_BLIND
+        x, y = int(sw * bx), int(sh * by)
+        log_click(screen, "免费听入口(坐标)", x, y)
+        log(f"🎬 没认到入口文字，按固定坐标点「免费听」({x},{y})")
+        tap(x, y)
+        return True
+
+    return False
+
+
+def launch_app():
+    """把汽水音乐拉到前台。"""
+    adb_command(["shell", "monkey", "-p", APP_PACKAGE,
+                 "-c", "android.intent.category.LAUNCHER", "1"])
+    log("▶️ 已在手机上打开汽水音乐")
+
+
 # ================== 主循环 ==================
 
 def main():
@@ -597,6 +698,14 @@ def main():
         prune_debug_dir()
         log(f"   调试图保留最近 {DEBUG_KEEP} 张（超出自动清理）")
 
+    # 把汽水音乐拉到前台，省得用户先手动打开
+    if AUTO_ENTER_AD:
+        try:
+            launch_app()
+        except Exception as e:
+            log(f"   ⚠️ 启动 App 失败: {e}")
+        log(f"   自动进入广告: 开（入口关键词 {list(AD_ENTRY_KEYS)}）")
+
     start_live(screen_off=SCREEN_OFF_RUN)
 
     miss_count = 0
@@ -607,6 +716,8 @@ def main():
     cd_target = None
     blind_done = False
     tight_noted = False
+    ad_miss = 0            # 连续多少次没找到广告目标
+    last_ad_entry = 0.0    # 上次尝试点「免费听」入口的时间
 
     while True:
         try:
@@ -657,6 +768,7 @@ def main():
 
             # ---------- 3. 整屏 OCR ----------
             clicked = None
+            items = []
             if (time.time() - last_full) >= FULL_OCR_GAP or miss_count == 0:
                 last_full = time.time()
                 items = run_ocr(screen)
@@ -664,9 +776,29 @@ def main():
 
             if clicked:
                 miss_count = 0
+                ad_miss = 0
                 if clicked not in NO_COOLDOWN_TARGETS:
                     time.sleep(CLICK_COOLDOWN)
                 continue
+
+            # ---------- 3.5 自动点开「免费听」入口 ----------
+            # 停在歌曲播放页时，右下角有个「免费听29天」胶囊，
+            # 点它才进广告。这里连续几次找不到目标就主动去点，
+            # 整个流程不需要人手动开广告。
+            if AUTO_ENTER_AD and countdown is None:
+                ad_miss += 1
+                # 广告播放中（读到倒计时）绝不碰入口，避免打断播放
+                if ad_miss >= AD_ENTRY_AFTER_MISS:
+                    if time.time() - last_ad_entry >= AD_ENTRY_RETRY:
+                        last_ad_entry = time.time()
+                        # 第一次尽量靠 OCR 精确定位；认不出来就用坐标兜底
+                        if enter_ad(screen, items, allow_blind=True):
+                            ad_miss = 0
+                            miss_count = 0
+                            close_fail = 0
+                            log("🎬 已点开入口，等待广告开始…")
+                            time.sleep(1.5)
+                            continue
 
             # ---------- 4. 找不到目标时判断是否该点 × ----------
             # 关键：只要读到倒计时，说明广告正在正常播放，
