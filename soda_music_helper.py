@@ -62,13 +62,16 @@ CLOSE_WAIT = 1.2               # 点完 × 等弹窗关闭
 AUTO_ENTER_AD = True
 # 入口按钮要匹配的文字（「免费听29天」「免费听30天」都算）
 AD_ENTRY_KEYS = ("免费听", "免费享")
-# 找不到入口时，隔多久再试一次点入口
-AD_ENTRY_RETRY = 6.0
-# 连续未命中多少次才开始点入口（避免广告播放期间误触）
-AD_ENTRY_AFTER_MISS = 8
 # OCR 认不出入口时的兜底坐标（实测 vivo X100 1260x2800 上就是这儿）
 # 关闭它可设为 None，只用 OCR 定位。
 AD_ENTRY_BLIND = (0.750, 0.816)
+# 连续未命中多少次才开始尝试点入口。
+# 原来是 8 次，配上 ~3 秒的轮询要等 20 多秒才动手，太慢了。
+# 现在 1 次即可：只要这一屏没认出任何广告目标（也没倒计时），
+# 就认为人停在播放页，立刻去点「免费听」。
+AD_ENTRY_AFTER_MISS = 1
+# 点了入口之后等多久才允许再点（防止连点把广告点没了）
+AD_ENTRY_RETRY = 8.0
 
 # ===== 其他 =====
 # 是否让 scrcpy 在启动时关掉手机屏幕（真熄屏，仍能推流）
@@ -611,11 +614,19 @@ def is_ad_entry_text(text):
     t = normalize_text(text)
     if not t:
         return False
+
+    # 入口胶囊本身很短：「免费听29天」最长也就 6~7 个字。
+    # 一旦识别结果很长，多半是日志行、说明文字，直接排除，
+    # 否则会把「自动进入广告：开（入口关键词【免费听…】）」也当成按钮。
+    if len(t) > 10:
+        return False
+
     for k in AD_ENTRY_KEYS:
         if k in t:
             return True
-    # 形近 / 残缺兜底：「免费X」且长度不长，大概率就是这个胶囊
-    if "免费" in t and len(t) <= 8:
+
+    # 形近兜底：「免费」开头且带个位数天数，比如「免费斤29天」
+    if t.startswith("免费") and any(ch.isdigit() for ch in t):
         return True
     return False
 
@@ -769,7 +780,8 @@ def main():
             # ---------- 3. 整屏 OCR ----------
             clicked = None
             items = []
-            if (time.time() - last_full) >= FULL_OCR_GAP or miss_count == 0:
+            do_full = (time.time() - last_full) >= FULL_OCR_GAP or miss_count == 0
+            if do_full:
                 last_full = time.time()
                 items = run_ocr(screen)
                 clicked = find_and_click(screen, items)
@@ -782,32 +794,40 @@ def main():
                 continue
 
             # ---------- 3.5 自动点开「免费听」入口 ----------
-            # 停在歌曲播放页时，右下角有个「免费听29天」胶囊，
-            # 点它才进广告。这里连续几次找不到目标就主动去点，
-            # 整个流程不需要人手动开广告。
-            if AUTO_ENTER_AD and countdown is None:
-                ad_miss += 1
-                # 广告播放中（读到倒计时）绝不碰入口，避免打断播放
-                if ad_miss >= AD_ENTRY_AFTER_MISS:
+            # 放在「点 × 关闭弹窗」之前：一进来就判断，
+            # 不然会先傻点好几次 × 再轮到入口，白白拖十几秒。
+            #
+            # 触发条件很宽松：这一屏既没有倒计时、也没认出任何广告目标，
+            # 就认为人还停在歌曲播放页，直接点「免费听29天」进广告。
+            if AUTO_ENTER_AD and countdown is None and do_full:
+                # 屏幕上要是真能看到入口文字，立刻点，不用等计数
+                has_entry_text = bool(find_ad_entry(items, sw, sh))
+                if has_entry_text or ad_miss >= AD_ENTRY_AFTER_MISS:
                     if time.time() - last_ad_entry >= AD_ENTRY_RETRY:
                         last_ad_entry = time.time()
-                        # 第一次尽量靠 OCR 精确定位；认不出来就用坐标兜底
-                        if enter_ad(screen, items, allow_blind=True):
+                        if enter_ad(screen, items, allow_blind=not has_entry_text):
                             ad_miss = 0
                             miss_count = 0
                             close_fail = 0
                             log("🎬 已点开入口，等待广告开始…")
                             time.sleep(1.5)
                             continue
+                        ad_miss = 0
+                else:
+                    ad_miss += 1
 
             # ---------- 4. 找不到目标时判断是否该点 × ----------
             # 关键：只要读到倒计时，说明广告正在正常播放，
             # 此时绝不能点 ×（那是在关闭广告，会触发「继续观看」挽留弹窗）。
-            # 只有「既没有倒计时、也没有任何目标按钮」才认为被弹窗挡住。
             playing = countdown is not None
 
-            if not playing:
-                # 没有倒计时才算「可能被挡住了」，这时才考虑点 ×
+            # 另一个关键：如果屏幕上有「免费听」入口，说明这是歌曲播放页，
+            # 不是被弹窗挡住 —— 之前这里会把右上角的搜索图标当成 ×，
+            # 一路猛点，白等二十多秒才轮到真正的入口。
+            on_song_page = bool(find_ad_entry(items, sw, sh))
+
+            if not playing and not on_song_page:
+                # 没有倒计时、也不是歌曲页，才算「可能被挡住了」
                 if tap_close_x(screen):
                     close_fail = 0
                     miss_count = 0
@@ -824,7 +844,7 @@ def main():
                     time.sleep(CLOSE_WAIT)
                     continue
             else:
-                # 广告正常播放中：什么都不用做，安静等倒计时归零
+                # 广告播放中 / 歌曲页：什么都不做，别乱点
                 close_fail = 0
 
             # ---------- 5. 按倒计时决定睡眠 ----------
