@@ -898,6 +898,16 @@ function setText(id, v){
   if(el) el.textContent = v;
 }
 
+/* 秒数 → 00:00 / 1:02:03 */
+function fmtDuration(sec){
+  sec = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
 function render(d){
   state = d || {};
   const dev = (d && d.device) || {};
@@ -947,6 +957,20 @@ function render(d){
   if(bT){
     bT.disabled = !running;
   }
+
+  /* ---------- 统计三格 ----------
+     这三个数字之前从来没被渲染过：后端算得好好的（total / cycles /
+     session_seconds），前端却一直挂着初始的 0 和 00:00，
+     所以跑了一整天也纹丝不动。 */
+  const stats = (d && d.stats) || {};
+  setText('sTotal', stats.total != null ? stats.total : 0);
+  setText('sCycle', stats.cycles != null ? stats.cycles : 0);
+
+  const sec = Number(stats.session_seconds || 0);
+  setText('sSession', fmtDuration(sec));
+  // 跑起来后时长那格换成高亮色，一眼能看出在计时
+  const sS = $('sSession');
+  if(sS) sS.style.color = sec > 0 ? 'var(--amber)' : '';
 
   // 右上角两个状态灯：之前一直写死，从没被更新过，
   // 所以连着手机也显示「未连接」、跑着也显示「空闲」。
