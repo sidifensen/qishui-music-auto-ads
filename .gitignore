@@ -5,7 +5,8 @@ __pycache__/
 # 运行产物
 debug_clicks/
 stats.json
-shots/
+/shots/*
+!/shots/ui_new.png
 
 # 临时文件
 _*.png
