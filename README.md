@@ -1,10 +1,10 @@
 # 汽水音乐自动看广告工具
 
-Soda Music Helper 是一款在 Windows 上运行的汽水音乐自动看广告工具。通过 USB 或无线 ADB 连接安卓手机，在本地网页控制台启动后，工具会自动进入激励视频广告、识别领取按钮并领取免费听歌时长。
+这款 Windows 工具通过 USB 或无线 ADB 连接安卓手机。连接后，在本地网页控制台点击「启动」，即可自动进入激励视频广告、识别领取按钮并领取免费听歌时长。
 
 [快速开始](#快速开始) · [无线调试](#无线调试可选) · [常见问题](#常见问题) · [下载 ZIP](https://github.com/sidifensen/qishui-music-auto-ads/archive/refs/heads/main.zip)
 
-![汽水音乐自动看广告工具的网页控制台，显示手机实时画面、领取统计和运行日志](shots/ui_new.png)
+![汽水音乐自动看广告工具的网页控制台，包含手机预览、领取统计和运行日志](shots/ui_new.png)
 
 ---
 
@@ -40,7 +40,7 @@ Soda Music Helper 是一款在 Windows 上运行的汽水音乐自动看广告�
 ```
 qishui-music-auto-ads/
 ├── server.py                 # Web 控制台后端（FastAPI）
-├── soda_music_helper.py      # 核心自动化脚本
+├── qishui_music_auto_ads.py   # 核心自动化脚本
 ├── live_screen.py            # scrcpy 实时推流与解码
 ├── ui/index.html             # 网页控制台界面
 ├── 启动.bat                  # Windows 一键启动
@@ -188,7 +188,7 @@ List of devices attached
 
 ## 配置说明
 
-全部配置集中在 `soda_music_helper.py` 顶部的「配置区」。
+核心脚本配置位于 `qishui_music_auto_ads.py` 顶部的「配置区」。
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|

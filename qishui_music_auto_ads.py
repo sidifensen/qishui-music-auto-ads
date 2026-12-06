@@ -1,4 +1,4 @@
-"""Soda Music Helper —— 汽水音乐自动看广告领时长
+"""汽水音乐自动看广告工具的核心脚本。
 
 原理：adb 截屏 → RapidOCR 读文字 → 匹配目标词 → adb 点击。
 不注入 App、不读内存，App 改版后只要按钮文字还在就能用。
@@ -698,7 +698,7 @@ def launch_app():
 # ================== 主循环 ==================
 
 def main():
-    log("🚀 Soda Music Helper 启动（OCR 识别 + ADB 点击）")
+    log("🚀 汽水音乐自动看广告工具已启动（OCR 识别 + ADB 点击）")
     log(f"   adb: {ADB}")
     log(f"   目标: {TARGETS}")
     log(f"   快速通道: {'开' if FAST_CHECK else '关'}  "

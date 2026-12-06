@@ -1,6 +1,6 @@
-"""Soda Music Helper —— 控制台后端
+"""汽水音乐自动看广告工具的控制台后端。
 
-把 soda_music_helper.py 的自动化逻辑包成一个可在浏览器里看、可操作的服务：
+通过本地网页查看和操作 qishui_music_auto_ads.py 的自动化流程：
   - 设备：扫描 / 连接 / 断开 / 截图预览
   - 脚本：启动 / 停止 / 暂停，参数热改
   - 统计：今日领取次数、连续运行时长、点击明细
@@ -38,7 +38,7 @@ APP_PACKAGE = "com.luna.music"
 
 ADB = str(BUNDLED_ADB) if BUNDLED_ADB.is_file() else "adb"
 
-app = FastAPI(title="Soda Music Helper Console")
+app = FastAPI(title="汽水音乐自动看广告工具")
 
 # ============================================================
 # 设备
@@ -300,7 +300,7 @@ stats = Stats()
 # 脚本进程控制
 # ============================================================
 
-SCRIPT = SCRIPT_DIR / "soda_music_helper.py"
+SCRIPT = SCRIPT_DIR / "qishui_music_auto_ads.py"
 
 DEFAULT_CONFIG = {
     "TARGETS": ["领取奖励", "继续观看", "领取成功", "立即解锁", "明日畅听", "提前领"],

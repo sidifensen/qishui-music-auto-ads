@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title Soda Music Helper
+title 汽水音乐自动看广告工具
 cd /d "%~dp0"
 
 set PYTHONIOENCODING=utf-8
@@ -8,7 +8,7 @@ set PYTHONUTF8=1
 set PATH=%~dp0tools\platform-tools;%~dp0tools\scrcpy;%PATH%
 
 echo ==========================================
-echo   Soda Music Helper
+echo   汽水音乐自动看广告工具
 echo ==========================================
 echo.
 
