@@ -7,20 +7,25 @@
 import json
 import os
 import re
-import subprocess
 import sys
 import time
+import urllib.request
 from datetime import datetime
 
 import cv2
 import numpy as np
 from rapidocr_onnxruntime import RapidOCR
 
+from device_backend import create_backend
 from live_screen import LiveScreen
 
+# 平台后端：Android 走 adb，iPhone 走 pymobiledevice3 CoreDevice。
+# 控制台启动子进程时会通过 SODA_PLATFORM / SODA_DEVICE 指定。
+BACKEND = create_backend()
+
 # ================== 配置区 ==================
-# 汽水音乐的包名
-APP_PACKAGE = "com.luna.music"
+# 汽水音乐包名：Android 是 com.luna.music，iOS 是 com.soda.music
+APP_PACKAGE = os.environ.get("SODA_APP_ID") or BACKEND.app_id
 
 # 目标文字（按优先级：先点靠前的）
 TARGETS = ["领取奖励", "继续观看", "领取成功", "立即解锁", "明日畅听", "提前领"]
@@ -55,10 +60,18 @@ BLIND_SETTLE = 0.35            # 盲点后等多久再截图验证
 # ===== 直播弹窗：点右上角 × 关掉 =====
 CLOSE_FAIL_LIMIT = 3           # 连续几次没找到 × 才用返回键
 CLOSE_WAIT = 1.2               # 点完 × 等弹窗关闭
+CLOSE_Y_RATIO = 0.07           # 右上角 × 搜索区域高度（占屏幕比例）
+
+# iPhone 点完右上角「领取成功」后，中间「领取奖励」弹窗位置固定；
+# 盲点一下可以省掉一次 1 秒左右的 CoreDevice 截图 + OCR。
+IOS_BLIND_REWARD = True
+IOS_REWARD_X_RATIO = 0.50
+IOS_REWARD_Y_RATIO = 0.57
 
 # ===== 自动入口：进 App 后自己点开「免费听」，不用手动开广告 =====
 # 歌曲播放页右下角有个「免费听29天」胶囊，点它才会进激励广告流程。
 # 脚本进来后如果一直停在播放页找不到目标，就会主动去点这个入口。
+AUTO_LAUNCH_APP = True
 AUTO_ENTER_AD = True
 # 入口按钮要匹配的文字（「免费听29天」「免费听30天」都算）
 AD_ENTRY_KEYS = ("免费听", "免费享")
@@ -72,6 +85,12 @@ AD_ENTRY_BLIND = (0.750, 0.816)
 AD_ENTRY_AFTER_MISS = 1
 # 点了入口之后等多久才允许再点（防止连点把广告点没了）
 AD_ENTRY_RETRY = 8.0
+
+# iOS 上「免费听」入口和「领取成功」都没有安卓那样的固定实测坐标，
+# 默认关闭盲点，只靠 OCR 定位，避免点错位置。
+if BACKEND.kind != "android":
+    AD_ENTRY_BLIND = None
+    ENABLE_BLIND_TAP = False
 
 # ===== 其他 =====
 # 是否让 scrcpy 在启动时关掉手机屏幕（真熄屏，仍能推流）
@@ -108,10 +127,28 @@ if isinstance(_override, dict):
                "FAST_CHECK", "FAST_INTERVAL", "FULL_OCR_GAP", "TIGHT_COUNTDOWN",
                "TIGHT_INTERVAL", "SUCCESS_MAX_REPEAT", "CLOSE_FAIL_LIMIT",
                "SAVE_CLICK_DEBUG", "FAST_GRAY", "ENABLE_BLIND_TAP",
-               "DEBUG_KEEP", "AUTO_ENTER_AD", "AD_ENTRY_RETRY",
-               "AD_ENTRY_AFTER_MISS"):
+               "DEBUG_KEEP", "AUTO_LAUNCH_APP", "AUTO_ENTER_AD", "AD_ENTRY_RETRY",
+               "AD_ENTRY_AFTER_MISS", "BLIND_X_RATIO", "BLIND_Y_RATIO",
+               "AD_ENTRY_BLIND", "TARGET_ROI"):
         if _k in _override:
             globals()[_k] = _override[_k]
+
+# iPhone / iPhone 镜像的「看广告领时长」页面：卡片上的按钮文字是「领时长」。
+# 安卓端没有这个文案，所以只在非 Android 平台把它加到目标列表最前面。
+if BACKEND.kind != "android":
+    TARGETS = list(TARGETS)
+    if "跳过" not in TARGETS:
+        TARGETS.insert(0, "跳过")
+    if "领时长" not in TARGETS:
+        TARGETS.insert(1, "领时长")
+    # 广告顶部倒计时在 iPhone 上大约 y=10~15%，比安卓的 9% 更低一点
+    FAST_ROI = {"x": (0.50, 1.0), "y": (0.0, 0.16)}
+    # iPhone 广告/直播间的 × 在顶部约 12% 的位置，安卓是 7%
+    CLOSE_Y_RATIO = 0.16
+    SUCCESS_MAX_REPEAT = 1
+    # iOS 视频页右下角有「免费听4天」，点它同样会直接进入激励广告，
+    # 所以保持自动入口，不需要用户手动点。
+    AUTO_ENTER_AD = True
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEBUG_DIR = os.path.join(SCRIPT_DIR, "debug_clicks")
@@ -121,20 +158,44 @@ click_seq = 0
 
 # ================== 基础工具 ==================
 
-def _find_adb():
-    """优先用项目自带的 adb，保证行为一致；找不到才回退 PATH。"""
-    bundled = os.path.join(SCRIPT_DIR, "tools", "platform-tools", "adb.exe")
-    if os.path.isfile(bundled):
-        return bundled
-    import shutil
-    return shutil.which("adb") or shutil.which("adb.exe") or "adb"
-
-
-ADB = _find_adb()
+ADB = getattr(BACKEND, "adb_path", "ios-coredevice")
 
 
 def log(msg):
     print(msg, flush=True)
+
+
+SERVER_URL = os.environ.get("SODA_SERVER", "").rstrip("/")
+_preview_last = 0.0
+
+
+def push_preview(frame):
+    """把脚本当前画面推给网页控制台，避免预览和脚本抢 iPhone 隧道。"""
+    global _preview_last
+    if BACKEND.kind == "android" or not SERVER_URL or frame is None:
+        return
+    now = time.time()
+    if now - _preview_last < 0.2:
+        return
+    _preview_last = now
+    try:
+        h, w = frame.shape[:2]
+        if w > 480:
+            frame = cv2.resize(frame, (480, int(480 * h / w)),
+                               interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", frame,
+                               [cv2.IMWRITE_JPEG_QUALITY, 62])
+        if not ok:
+            return
+        req = urllib.request.Request(
+            SERVER_URL + "/api/script/frame",
+            data=buf.tobytes(),
+            headers={"Content-Type": "image/jpeg"},
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=0.8).read()
+    except Exception:
+        pass
 
 
 def get_ocr():
@@ -146,77 +207,6 @@ def get_ocr():
     return ocr_engine
 
 
-def adb_command(cmd):
-    """执行 adb 命令，始终锁定到具体设备，避免多连接时报错。"""
-    serial = _serial()
-    target = ["-s", serial] if serial else []
-    return subprocess.run([ADB] + target + cmd, capture_output=True, text=True)
-
-
-# ================== 截图 ==================
-
-_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-_REMOTE_PNG = "/data/local/tmp/_soda_shot.png"
-
-
-def _decode_png(raw):
-    """解码 adb 传回的 PNG。
-
-    Windows 下 exec-out 会把 \n 改写成 \r\n，污染二进制，
-    所以先尝试原样解码，失败再试还原后的字节。
-    """
-    if not raw:
-        return None
-    for data in (raw, raw.replace(b"\r\n", b"\n")):
-        idx = data.find(_PNG_MAGIC)
-        if idx < 0:
-            continue
-        img = cv2.imdecode(np.frombuffer(data[idx:], np.uint8), cv2.IMREAD_COLOR)
-        if img is not None:
-            return img
-    return None
-
-
-# ================== 设备 ==================
-_adb_serial = {"v": None}
-
-
-def _serial():
-    """拿设备序列号并缓存。
-
-    Android 11+ 无线调试会同时存在 mDNS 自动连接和手动 connect 两条连接，
-    同一台手机会被 adb 当成两台，所有命令都会报 more than one device。
-    这里去重后只取一条，且优先 mDNS。
-    """
-    if _adb_serial["v"]:
-        return _adb_serial["v"]
-    try:
-        r = subprocess.run([ADB, "devices", "-l"], capture_output=True,
-                           text=True, timeout=5)
-        cands = []
-        for line in r.stdout.splitlines()[1:]:
-            parts = line.strip().split()
-            if len(parts) < 2 or parts[1] != "device":
-                continue
-            info = {}
-            for p in parts[2:]:
-                if ":" in p:
-                    k, v = p.split(":", 1)
-                    info[k] = v
-            cands.append({
-                "serial": parts[0],
-                "mdns": "_adb-tls" in parts[0],
-            })
-        if not cands:
-            return None
-        mdns = [c for c in cands if c["mdns"]]
-        pick = mdns[0] if mdns else cands[0]
-        _adb_serial["v"] = pick["serial"]
-        return pick["serial"]
-    except Exception:
-        return None
-
-
 # ================== 画面来源 ==================
 # 优先 scrcpy 实时流（30+ FPS，支持真熄屏），失败自动回退 adb 截图。
 _live = None
@@ -226,11 +216,13 @@ _live_last_seq = -1
 def start_live(screen_off=False):
     """启动实时画面源。脚本开始运行时调用一次。"""
     global _live
+    if BACKEND.kind != "android":
+        # iOS 的 CoreDevice 截图是原生接口，直接在 screenshot() 里调用即可
+        return None
     if _live and _live.is_alive():
         return _live
-    serial = _serial()
     _live = LiveScreen(
-        ADB, serial=serial, screen_off=screen_off,
+        ADB, serial=BACKEND.serial, screen_off=screen_off,
         on_log=lambda m: log(f"   [影像] {m}"),
     )
     _live.start()
@@ -259,27 +251,11 @@ def screenshot():
     if _live is not None:
         f = _live.latest()
         if f is not None:
+            push_preview(f)
             return f
-    return _shot_via_adb()
-
-
-def _shot_via_adb():
-    """兜底：单次 adb shell 串行 screencap + cat。"""
-    serial = _serial()
-    target = ["-s", serial] if serial else []
-    try:
-        r = subprocess.run(
-            [ADB] + target + ["exec-out", "sh", "-c",
-                              f"screencap -p {_REMOTE_PNG} && cat {_REMOTE_PNG}"],
-            capture_output=True, timeout=8,
-        )
-        if r.returncode == 0:
-            img = _decode_png(r.stdout)
-            if img is not None:
-                return img
-    except Exception:
-        pass
-    return None
+    frame = BACKEND.screenshot()
+    push_preview(frame)
+    return frame
 
 
 # ================== 文字处理 ==================
@@ -451,7 +427,7 @@ def log_click(screen, target, x, y):
 
 
 def tap(x, y):
-    adb_command(["shell", "input", "tap", str(int(x)), str(int(y))])
+    BACKEND.tap(x, y)
 
 
 # ================== 目标识别 ==================
@@ -520,7 +496,7 @@ def find_close_x(screen):
     h, w = screen.shape[:2]
     # 取最右侧一条窄带：× 永远贴在屏幕右边缘，往左会撞到文字
     x0, x1 = int(w * 0.90), w
-    y0, y1 = 0, int(h * 0.07)
+    y0, y1 = 0, int(h * CLOSE_Y_RATIO)
     if x1 <= x0 or y1 <= y0:
         return None
 
@@ -661,6 +637,24 @@ def find_ad_entry(items, sw=None, sh=None):
     return int(round(it[2])), int(round(it[3])), it[0]
 
 
+def find_reward_center_entry(items, sw, sh):
+    """找 iPhone 顶部「听歌已赚 xxx 金币」胶囊，点它进「看广告领时长」页面。"""
+    best = None
+    for it in items:
+        t = normalize_text(it[0])
+        if "听歌已赚" not in t and not ("听歌" in t and "金币" in t):
+            continue
+        x, y = it[2], it[3]
+        # 胶囊固定在右上角：越靠右、越靠上越优先
+        score = (x / float(sw)) + (1.0 - y / float(sh))
+        if best is None or score > best[0]:
+            best = (score, it)
+    if best is None:
+        return None
+    it = best[1]
+    return int(round(it[2])), int(round(it[3])), it[0]
+
+
 def enter_ad(screen, items, allow_blind=False):
     """点开「免费听」入口。成功返回 True。
 
@@ -690,16 +684,15 @@ def enter_ad(screen, items, allow_blind=False):
 
 def launch_app():
     """把汽水音乐拉到前台。"""
-    adb_command(["shell", "monkey", "-p", APP_PACKAGE,
-                 "-c", "android.intent.category.LAUNCHER", "1"])
-    log("▶️ 已在手机上打开汽水音乐")
+    BACKEND.launch_app(APP_PACKAGE)
+    log("▶️ 已在设备上打开汽水音乐")
 
 
 # ================== 主循环 ==================
 
 def main():
-    log("🚀 汽水音乐自动看广告工具已启动（OCR 识别 + ADB 点击）")
-    log(f"   adb: {ADB}")
+    log("🚀 汽水音乐自动看广告工具已启动（OCR 识别 + 自动点击）")
+    log(f"   平台: {BACKEND.kind}   设备接口: {ADB}")
     log(f"   目标: {TARGETS}")
     log(f"   快速通道: {'开' if FAST_CHECK else '关'}  "
         f"盲点: {'开' if ENABLE_BLIND_TAP else '关'}")
@@ -710,14 +703,20 @@ def main():
         log(f"   调试图保留最近 {DEBUG_KEEP} 张（超出自动清理）")
 
     # 把汽水音乐拉到前台，省得用户先手动打开
-    if AUTO_ENTER_AD:
+    if AUTO_LAUNCH_APP:
         try:
             launch_app()
         except Exception as e:
             log(f"   ⚠️ 启动 App 失败: {e}")
+
+    if AUTO_ENTER_AD:
         log(f"   自动进入广告: 开（入口关键词 {list(AD_ENTRY_KEYS)}）")
 
-    start_live(screen_off=SCREEN_OFF_RUN)
+    if BACKEND.kind != "android":
+        log(f"⏳ 正在连接 {BACKEND.kind} 设备（首次连接需要几秒）…")
+        if not BACKEND.start():
+            log(f"   ⚠️ 设备连接失败: {BACKEND.init_error}")
+    start_live(screen_off=SCREEN_OFF_RUN and BACKEND.kind == "android")
 
     miss_count = 0
     close_fail = 0
@@ -729,6 +728,7 @@ def main():
     tight_noted = False
     ad_miss = 0            # 连续多少次没找到广告目标
     last_ad_entry = 0.0    # 上次尝试点「免费听」入口的时间
+    last_reward_center = 0.0
 
     while True:
         try:
@@ -757,6 +757,13 @@ def main():
                 countdown = None
                 cd_target = None
                 blind_done = False
+                if BACKEND.kind != "android" and IOS_BLIND_REWARD:
+                    # 点完「领取成功」后弹窗里一定有「领取奖励」；直接按屏幕比例点，
+                    # 少一次截图（iPhone CoreDevice 截图约 1 秒，能明显减少延迟）。
+                    time.sleep(0.75)
+                    tap(sw * IOS_REWARD_X_RATIO, sh * IOS_REWARD_Y_RATIO)
+                    log("⚡ 盲点「领取奖励」")
+                    success_repeat = 0
                 continue
 
             cd = parse_countdown(items_fast)
@@ -784,6 +791,13 @@ def main():
             if do_full:
                 last_full = time.time()
                 items = run_ocr(screen)
+                # iOS 广告顶部的「xx 秒后可领奖励」可能落在快速通道边缘，
+                # 整屏 OCR 再补一次倒计时解析，避免把广告误判成弹窗而点 ×。
+                cd_full = parse_countdown(items)
+                if cd_full is not None and cd_full != countdown:
+                    countdown = cd_full
+                    cd_target = time.time() + cd_full
+                    blind_done = False
                 clicked = find_and_click(screen, items)
 
             if clicked:
@@ -792,6 +806,20 @@ def main():
                 if clicked not in NO_COOLDOWN_TARGETS:
                     time.sleep(CLICK_COOLDOWN)
                 continue
+
+            # ---------- 3.2 iOS：自动进入「看广告领时长」页面 ----------
+            # 参考 qishuiAScriptProject：视频页右上角有「听歌已赚 xxx 金币」胶囊，
+            # 点它进入「看广告 免费听VIP / 领时长」卡片。
+            if BACKEND.kind != "android" and do_full and countdown is None:
+                hit_center = find_reward_center_entry(items, sw, sh)
+                if hit_center and time.time() - last_reward_center >= 6:
+                    x, y, txt = hit_center
+                    last_reward_center = time.time()
+                    log_click(screen, "金币入口", x, y)
+                    log(f"🎁 打开「{txt}」进入看广告领时长页面")
+                    tap(x, y)
+                    time.sleep(1.5)
+                    continue
 
             # ---------- 3.5 自动点开「免费听」入口 ----------
             # 放在「点 × 关闭弹窗」之前：一进来就判断，
@@ -821,12 +849,24 @@ def main():
             # 此时绝不能点 ×（那是在关闭广告，会触发「继续观看」挽留弹窗）。
             playing = countdown is not None
 
+            # iPhone 广告结束会自动进入直播间。直播间右上角有「更多直播」，
+            # 用文字信号定位后按固定比例点 ×；不能像安卓那样扫描右上角
+            # 白色像素，否则会把 iPhone 状态栏的时间/电量当成交叉按钮。
+            if BACKEND.kind != "android" and not playing and do_full:
+                if any("更多直播" in normalize_text(it[0]) for it in items):
+                    log("⚡ 关闭直播广告")
+                    tap(sw * 0.97, sh * 0.115)
+                    close_fail = 0
+                    miss_count = 0
+                    time.sleep(CLOSE_WAIT)
+                    continue
+
             # 另一个关键：如果屏幕上有「免费听」入口，说明这是歌曲播放页，
             # 不是被弹窗挡住 —— 之前这里会把右上角的搜索图标当成 ×，
             # 一路猛点，白等二十多秒才轮到真正的入口。
             on_song_page = bool(find_ad_entry(items, sw, sh))
 
-            if not playing and not on_song_page:
+            if not playing and not on_song_page and BACKEND.kind == "android":
                 # 没有倒计时、也不是歌曲页，才算「可能被挡住了」
                 if tap_close_x(screen):
                     close_fail = 0
@@ -839,7 +879,7 @@ def main():
                 close_fail += 1
                 if close_fail >= CLOSE_FAIL_LIMIT:
                     log("⚠️ 页面无响应，按返回键")
-                    adb_command(["shell", "input", "keyevent", "4"])
+                    BACKEND.back()
                     close_fail = 0
                     time.sleep(CLOSE_WAIT)
                     continue
@@ -869,7 +909,7 @@ def main():
             miss_count += 1
             if miss_count >= MISS_LIMIT:
                 log("⚠️ 长时间未命中，按返回键")
-                adb_command(["shell", "input", "keyevent", "4"])
+                BACKEND.back()
                 miss_count = 0
                 time.sleep(1.5)
 
@@ -891,3 +931,8 @@ if __name__ == "__main__":
         main()
     finally:
         stop_live()
+        if BACKEND.kind != "android":
+            try:
+                BACKEND.close()
+            except Exception:
+                pass
