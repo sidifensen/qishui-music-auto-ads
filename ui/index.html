@@ -119,6 +119,19 @@ body::before{
   font-family:var(--font-ui);font-size:10.5px;
   color:var(--faint);white-space:nowrap;
 }
+.plat{
+  height:24px;padding:0 6px;border:1px solid var(--line-2);border-radius:2px;
+  background:var(--panel);color:var(--text);font-family:var(--font-ui);
+  font-size:10.5px;outline:none;cursor:pointer;
+}
+.plat:focus{border-color:var(--lime)}
+/* iPhone 模式：安卓专属按钮隐藏 */
+body.ios-mode #btnScreenOff,
+body.ios-mode #btnDim,
+body.ios-mode #btnRestore,
+body.ios-mode #btnDnd,
+body.ios-mode #btnMute,
+body.ios-mode #manualRow{display:none!important}
 
 /* ============ 左：设备 ============ */
 .device-body{
@@ -508,6 +521,11 @@ body::before{
       <div class="panel-head">
         <h2>设备</h2>
         <div class="head-right">
+          <select class="plat" id="platformSel" onchange="changePlatform(this.value)" title="选择目标平台">
+            <option value="auto">自动</option>
+            <option value="android">安卓</option>
+            <option value="ios">iPhone</option>
+          </select>
           <span class="meta" id="devCount">—</span>
           <button class="btn tiny" id="btnPreview" onclick="togglePreview()"><span class="ico"><svg viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></span><span class="lbl" id="previewLbl">预览关</span></button>
           <button class="btn tiny" onclick="showHelp()" title="使用说明"><span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12" y2="17"/></svg></span></button>
@@ -620,6 +638,16 @@ body::before{
       <button class="btn tiny" onclick="hideHelp()">关闭</button>
     </div>
     <div class="modal-body">
+
+      <section>
+        <h4>iPhone 用户先看这里</h4>
+        <p class="note" style="line-height:1.9">
+          iPhone 模式不使用 USB 调试，而是通过 macOS 的 pymobiledevice3 / CoreDevice 接口。
+          请先打开 iPhone 的「开发者模式」、信任此 Mac，并执行
+          <code>./.venv/bin/pymobiledevice3 mounter auto-mount</code>。
+          详细步骤见 README 的「iPhone（iOS）使用说明」。
+        </p>
+      </section>
 
       <section>
         <h4>第一步：打开开发者选项</h4>
@@ -912,6 +940,11 @@ function render(d){
   state = d || {};
   const dev = (d && d.device) || {};
   const list = dev.devices || [];
+  const pf = dev.platform || (d && d.platform) || 'android';
+  const pfSel = $('platformSel');
+  if(pfSel && (d && d.platform_pref)) pfSel.value = d.platform_pref;
+  document.body.classList.toggle('ios-mode', pf === 'ios');
+  setText('devCount', list.length ? (list.length + ' 台') : '—');
 
   setText('mModel', dev.model ? (dev.brand ? dev.brand + ' ' + dev.model : dev.model)
                              : (list.length ? (list[0].model || list[0].serial) : '未连接'));
@@ -1004,6 +1037,18 @@ function render(d){
 
   // 设备刚连上时，如果预览是开的，立刻补一帧
   if(dev.connected && previewOn) refreshScreen();
+}
+
+async function changePlatform(value){
+  const r = await post('/api/platform', {platform: value});
+  if(r.ok){
+    toast(r.message || ('已切换到 ' + value));
+    render({device: r.device, platform: r.platform, platform_pref: r.platform_pref,
+            runner: state && state.runner, stats: state && state.stats});
+    refresh();
+  } else {
+    toast(r.message || '切换失败', true);
+  }
 }
 
 /* ---------- 一键连接 ---------- */

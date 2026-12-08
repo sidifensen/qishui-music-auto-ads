@@ -17,3 +17,7 @@ pydantic
 # pywin32 用于 Windows 命名管道，av 用于解 H.264
 pywin32; sys_platform == "win32"
 av
+
+# iOS 设备控制（macOS 专用，免越狱）
+# pymobiledevice3 提供 CoreDevice 截图 / HID 点击 / App 启动
+pymobiledevice3>=11.71; sys_platform == "darwin"

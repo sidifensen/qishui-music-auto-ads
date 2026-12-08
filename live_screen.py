@@ -1,6 +1,6 @@
 """实时屏幕影像源
 
-优先用 scrcpy + Windows 命名管道 + PyAV 解 H.264（约 30 FPS），
+Windows 用 scrcpy 命名管道，macOS 用 FIFO，PyAV 解 H.264（约 30 FPS）；
 失败时自动回退到 adb screencap（约 0.7 FPS）。
 
 相比纯截图的三个好处：
@@ -10,6 +10,7 @@
 """
 
 import os
+import tempfile
 import uuid
 import subprocess
 import threading
@@ -18,6 +19,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+from device_backend import find_scrcpy as _find_scrcpy
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 # 管道名带随机后缀：避免上一次会话残留的句柄导致 CreateNamedPipe 报 231
@@ -30,32 +33,9 @@ def _popen_flags():
 
 
 def find_scrcpy():
-    """找 scrcpy.exe：先看项目目录，再查 winget 安装位置。"""
-    here = Path(__file__).resolve().parent
-    candidates = [
-        here / "tools" / "scrcpy" / "scrcpy.exe",
-        here / "scrcpy" / "scrcpy.exe",
-        here / "scrcpy.exe",
-    ]
-    # winget 装的 scrcpy
-    local = os.environ.get("LOCALAPPDATA", "")
-    if local:
-        pkg = Path(local) / "Microsoft" / "WinGet" / "Packages"
-        if pkg.is_dir():
-            try:
-                for d in pkg.glob("Genymobile.scrcpy*"):
-                    for exe in d.rglob("scrcpy.exe"):
-                        candidates.append(exe)
-                        break
-            except Exception:
-                pass
-    for p in candidates:
-        try:
-            if p.is_file():
-                return p
-        except Exception:
-            continue
-    return None
+    """兼容旧接口：实际查找逻辑统一放在 device_backend.find_scrcpy。"""
+    found = _find_scrcpy()
+    return Path(found) if found else None
 
 
 class _PipeReader:
@@ -109,6 +89,8 @@ class LiveScreen:
         self.fps = 0.0
         self._fps_n = 0
         self._fps_t0 = time.time()
+        self._proc = None
+        self._reader = None
 
     # ---------- 对外接口 ----------
     def latest(self):
@@ -128,9 +110,22 @@ class LiveScreen:
 
     def stop(self):
         self._stop.set()
+        # 先打断 scrcpy / FIFO 的阻塞读，再等线程退出
+        try:
+            if self._proc and self._proc.poll() is None:
+                self._proc.terminate()
+        except Exception:
+            pass
+        try:
+            if self._reader is not None:
+                self._reader.close()
+        except Exception:
+            pass
         if self._thread:
             self._thread.join(timeout=4)
             self._thread = None
+        self._proc = None
+        self._reader = None
         self.mode = "idle"
 
     def is_alive(self):
@@ -158,7 +153,7 @@ class LiveScreen:
     def _run(self):
         while not self._stop.is_set():
             try:
-                if self.scrcpy_path and os.name == "nt":
+                if self.scrcpy_path:
                     n = self._run_scrcpy()
                     if n == 0:
                         time.sleep(1.0)
@@ -185,6 +180,9 @@ class LiveScreen:
 
     def _run_scrcpy(self):
         """跑一段 scrcpy 会话，把解出的帧存起来。返回帧数。"""
+        if os.name != "nt":
+            return self._run_scrcpy_posix()
+
         try:
             import win32pipe
         except ImportError:
@@ -237,6 +235,7 @@ class LiveScreen:
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, **_popen_flags())
+            self._proc = proc
             win32pipe.ConnectNamedPipe(pipe, None)
 
             import av
@@ -273,6 +272,97 @@ class LiveScreen:
                 pass
             try:
                 pipe.close()
+            except Exception:
+                pass
+        return frames
+
+    def _run_scrcpy_posix(self):
+        """macOS / Linux：用 FIFO 接 scrcpy 的 MKV 录制流，再用 PyAV 解码。
+
+        scrcpy 在 Windows 上支持命名管道，在 macOS 上没有 Win32 管道，
+        所以这里创建一个临时 FIFO，让 scrcpy 把 MKV 流写进去，PyAV 从
+        另一端读取。效果和 Windows 命名管道完全一样。
+        """
+        import fcntl
+
+        self.mode = "scrcpy"
+        self._log("启动 scrcpy 实时流（FIFO）")
+
+        fifo_path = os.path.join(
+            tempfile.gettempdir(), f"soda_scrcpy_{uuid.uuid4().hex[:12]}.mkv")
+        try:
+            os.mkfifo(fifo_path, 0o600)
+        except Exception as e:
+            self._log(f"创建 FIFO 失败: {e}")
+            return 0
+
+        cmd = [
+            str(self.scrcpy_path),
+            "--no-window",
+            f"--record={fifo_path}",
+            "--record-format=mkv",
+            f"--max-fps={self.max_fps}",
+            f"--video-bit-rate={self.bit_rate}",
+            "--stay-awake",
+        ]
+        if self.screen_off:
+            cmd += ["--turn-screen-off", "--no-power-on"]
+        if self.serial:
+            cmd[1:1] = ["-s", self.serial]
+
+        proc = None
+        fd = None
+        frames = 0
+        started = time.time()
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._proc = proc
+            # 先用非阻塞方式打开读端，避免 scrcpy 启动失败时永久卡住
+            fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+            reader = os.fdopen(fd, "rb", buffering=0)
+            fd = None
+            self._reader = reader
+
+            import av
+            box = av.open(reader, format="matroska", mode="r")
+            for frame in box.decode(box.streams.video[0]):
+                if self._stop.is_set():
+                    break
+                img = frame.to_ndarray(format="bgr24")
+                self._put(img)
+                frames += 1
+                if time.time() - started > 240:
+                    break
+            try:
+                box.close()
+            except Exception:
+                pass
+            try:
+                reader.close()
+            except Exception:
+                pass
+        except Exception as e:
+            self._log(f"scrcpy 会话出错: {type(e).__name__}: {e}")
+        finally:
+            try:
+                if proc and proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        proc.kill()
+            except Exception:
+                pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            try:
+                os.unlink(fifo_path)
             except Exception:
                 pass
         return frames

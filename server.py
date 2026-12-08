@@ -13,8 +13,10 @@ import asyncio
 import json
 import os
 import re
+import signal
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -28,17 +30,62 @@ from pydantic import BaseModel
 import cv2
 import numpy as np
 
+from device_backend import (
+    AndroidDevice,
+    IOSDeviceService,
+    clear_backend_cache,
+    create_backend,
+    find_adb,
+    find_scrcpy,
+    list_all_devices,
+)
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 TOOLS_DIR = SCRIPT_DIR / "tools" / "platform-tools"
-BUNDLED_ADB = TOOLS_DIR / "adb.exe"
 STATS_FILE = SCRIPT_DIR / "stats.json"
 DEBUG_DIR = SCRIPT_DIR / "debug_clicks"
 LAST_ADDR_FILE = SCRIPT_DIR / "last_addr.txt"   # 记住上次连上的无线地址，避免写死在代码里
+PLATFORM_FILE = SCRIPT_DIR / "platform.txt"     # 控制台选的平台：auto / android / ios
 APP_PACKAGE = "com.luna.music"
 
-ADB = str(BUNDLED_ADB) if BUNDLED_ADB.is_file() else "adb"
+ADB = find_adb()
 
 app = FastAPI(title="汽水音乐自动看广告工具")
+
+
+# ============================================================
+# 平台选择
+# ============================================================
+
+
+def _read_platform_pref() -> str:
+    try:
+        value = PLATFORM_FILE.read_text(encoding="utf-8").strip().lower()
+        if value in ("auto", "android", "ios"):
+            return value
+    except Exception:
+        pass
+    return os.environ.get("SODA_PLATFORM", "auto").lower()
+
+
+_platform_pref = _read_platform_pref()
+
+
+def get_backend(force_platform: str | None = None):
+    """返回当前选中的设备后端。自动模式优先 Android，没安卓再找 iPhone。"""
+    pref = force_platform or _platform_pref
+    return create_backend(pref)
+
+
+def current_platform() -> str:
+    return get_backend().kind
+
+
+def _ios_guard(feature: str):
+    """Android 专用的接口在 iPhone 模式下返回友好提示。"""
+    if current_platform() == "ios":
+        return {"ok": False, "message": f"iPhone 模式不支持{feature}（Android 专用）"}
+    return None
 
 # ============================================================
 # 设备
@@ -52,81 +99,18 @@ def adb(*args, timeout=30):
         )
         return r.returncode, r.stdout, r.stderr
     except FileNotFoundError:
-        return -1, b"", "找不到 adb，请确认 tools/platform-tools/adb.exe 存在".encode()
+        return -1, b"", "找不到 adb。macOS 可执行：brew install android-platform-tools".encode()
     except subprocess.TimeoutExpired:
         return -2, b"", b"adb command timeout"
 
 
 def list_devices():
-    """列出设备，并按「同一台手机」去重。
-
-    Android 11+ 的无线调试会通过 mDNS 广播服务，adb 自动连上一条；
-    用户再手动 adb connect 就会多出第二条。两条其实是同一台手机，
-    不去重的话脚本执行 adb 命令会报 more than one device。
-    去重规则：同一 product+model 视为同一设备，优先保留 mDNS 连接。
-    """
-    rc, out, err = adb("devices", "-l")
-    if rc != 0:
-        return [], err.decode("utf-8", "replace").strip()
-
-    raw = []
-    stale = []
-    for line in out.decode("utf-8", "replace").splitlines()[1:]:
-        line = line.strip()
-        if not line:
-            continue
-        parts = line.split()
-        serial = parts[0]
-        state = parts[1] if len(parts) > 1 else "unknown"
-        # offline 的连接不参与，顺手清掉，否则会导致 more than one device
-        if state != "device":
-            if ":" in serial:
-                stale.append(serial)
-            continue
-        info = {}
-        for p in parts[2:]:
-            if ":" in p:
-                k, v = p.split(":", 1)
-                info[k] = v
-        raw.append({
-            "serial": serial,
-            "state": state,
-            "model": info.get("model", ""),
-            "product": info.get("product", ""),
-            "wireless": ":" in serial or "_adb-tls" in serial,
-            "_mdns": "_adb-tls" in serial,
-        })
-
-    # 按 product+model 去重，mDNS 连接优先
-    seen = {}
-    for d in raw:
-        key = (d["product"], d["model"])
-        if key == ("", ""):
-            key = (d["serial"],)
-        if key not in seen:
-            seen[key] = d
-        elif d["_mdns"] and not seen[key]["_mdns"]:
-            seen[key] = d
-
-    for sr in stale:
-        try:
-            adb("disconnect", sr, timeout=5)
-        except Exception:
-            pass
-
-    devices = []
-    for d in seen.values():
-        d.pop("_mdns", None)
-        devices.append(d)
-    return devices, ""
+    """Android 设备列表（保留原来的返回签名）。"""
+    return AndroidDevice().devices(), ""
 
 
 def pick_device():
-    devices, _ = list_devices()
-    for d in devices:
-        if d["state"] == "device":
-            return d
-    return None
+    return AndroidDevice().pick()
 
 
 def _decode_png(raw: bytes):
@@ -144,77 +128,21 @@ def _decode_png(raw: bytes):
 
 
 def grab_screen():
-    """截一张图，返回 BGR ndarray 或 None。
-
-    必须带 -s 锁定设备：USB 和无线同时连着一台手机时，
-    不带 -s 会报 more than one device/emulator，预览就黑屏。
-    """
-    dev = pick_device()
-    if not dev:
+    """按当前平台截一张图，返回 BGR ndarray 或 None。"""
+    try:
+        return get_backend().screenshot()
+    except Exception:
         return None
-    rc, out, _ = adb("-s", dev["serial"], "exec-out", "sh", "-c",
-                     "screencap -p /data/local/tmp/_cs.png && cat /data/local/tmp/_cs.png",
-                     timeout=25)
-    if rc != 0:
-        return None
-    return _decode_png(out)
 
 
 def device_snapshot():
-    dev = pick_device()
-    if not dev:
-        return {"connected": False, "devices": list_devices()[0]}
-    rc, out, _ = adb("-s", dev["serial"], "shell", "dumpsys", "window")
-    focus = ""
-    m = re.search(r"mCurrentFocus=Window\{[^}]*?\s([\w.]+/[\w.$]+)", out.decode("utf-8", "replace"))
-    if m:
-        focus = m.group(1)
-    rc2, out2, _ = adb("-s", dev["serial"], "shell", "wm", "size")
-    size = out2.decode("utf-8", "replace").strip().splitlines()
-    rc3, out3, _ = adb("-s", dev["serial"], "shell", "dumpsys", "battery")
-    battery = ""
-    mb = re.search(r"level:\s*(\d+)", out3.decode("utf-8", "replace"))
-    if mb:
-        battery = mb.group(1) + "%"
-    serial = dev["serial"]
-    # 市场名：vivo 用 ro.vivo.market.name，其他厂商回退到 model
-    market = ""
-    for prop in ("ro.vivo.market.name", "ro.config.marketing_name",
-                 "ro.product.marketname", "ro.oppo.market.name",
-                 "ro.product.model"):
-        rc, out, _ = adb("-s", serial, "shell", "getprop", prop)
-        v = out.decode("utf-8", "replace").strip()
-        if v:
-            market = v
-            break
-
-    brand = ""
-    rc, out, _ = adb("-s", serial, "shell", "getprop", "ro.product.brand")
-    if rc == 0:
-        brand = out.decode("utf-8", "replace").strip()
-
-    # 手机自身 WiFi 地址，给连接框做默认值
-    wifi_ip = ""
-    rc, out, _ = adb("-s", serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0")
-    m_ip = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out.decode("utf-8", "replace"))
-    if m_ip:
-        wifi_ip = m_ip.group(1)
-
-    return {
-        "connected": True,
-        "devices": list_devices()[0],
-        "serial": serial,
-        "model": market or dev["model"],
-        "raw_model": dev["model"],
-        "brand": brand,
-        "wireless": dev["wireless"],
-        "link": ("无线 " + serial) if dev["wireless"] else ("USB " + serial),
-        "focus": focus,
-        "size": size[-1] if size else "",
-        "battery": battery,
-        "wifi_ip": wifi_ip,
-        "in_app": focus.startswith(APP_PACKAGE),
-    }
+    try:
+        snap = get_backend().snapshot()
+    except Exception as e:
+        snap = {"connected": False, "devices": [], "error": str(e)}
+    snap["platform"] = get_backend().kind
+    snap["platform_pref"] = _platform_pref
+    return snap
 
 
 # ============================================================
@@ -336,6 +264,8 @@ class Runner:
         self.started_at = None
         self.last_session = 0.0   # 上一次运行的时长
         self._paused = False
+        self.latest_frame: bytes | None = None
+        self.latest_frame_at = 0.0
 
     # ---- 日志 ----
     def push(self, text):
@@ -349,27 +279,35 @@ class Runner:
                 return False, "脚本已在运行"
             if not SCRIPT.is_file():
                 return False, f"找不到脚本 {SCRIPT.name}"
-            # 启动前自动准备设备：开勿扰 + 保持常亮 + 唤醒 + 打开 App
-            dev = pick_device()
-            if dev:
-                serial = dev["serial"]
-                if self.config.get("BLOCK_NOTIFY", True):
-                    adb("-s", serial, "shell", "cmd", "notification", "set_dnd", "on")
-                    _saved_dnd["on"] = True
-                    self.push("已开启勿扰，通知不再遮挡屏幕")
-                adb("-s", serial, "shell", "settings", "put", "global",
-                    "stay_on_while_plugged_in", "7")
-                adb("-s", serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP")
-                adb("-s", serial, "shell", "monkey", "-p", APP_PACKAGE,
-                    "-c", "android.intent.category.LAUNCHER", "1")
-                self.push("已打开汽水音乐")
-                time.sleep(3.5)
+            backend = get_backend()
+            if backend.kind == "android":
+                # 启动前自动准备设备：开勿扰 + 保持常亮 + 唤醒 + 打开 App
+                dev = pick_device()
+                if dev:
+                    serial = dev["serial"]
+                    if self.config.get("BLOCK_NOTIFY", True):
+                        adb("-s", serial, "shell", "cmd", "notification", "set_dnd", "on")
+                        _saved_dnd["on"] = True
+                        self.push("已开启勿扰，通知不再遮挡屏幕")
+                    adb("-s", serial, "shell", "settings", "put", "global",
+                        "stay_on_while_plugged_in", "7")
+                    adb("-s", serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP")
+                    adb("-s", serial, "shell", "monkey", "-p", APP_PACKAGE,
+                        "-c", "android.intent.category.LAUNCHER", "1")
+                    self.push("已打开汽水音乐")
+                    time.sleep(3.5)
+            else:
+                self.push("iPhone 模式：脚本会通过 CoreDevice 自动打开汽水音乐")
             env = os.environ.copy()
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUTF8"] = "1"
+            env["SODA_PLATFORM"] = backend.kind
+            if getattr(backend, "serial", None):
+                env["SODA_DEVICE"] = str(backend.serial)
+            env["SODA_SERVER"] = "http://127.0.0.1:7788"
             env["SODA_CFG"] = json.dumps(self.config, ensure_ascii=False)
             self.proc = subprocess.Popen(
-                ["python", "-u", str(SCRIPT)],
+                [sys.executable, "-u", str(SCRIPT)],
                 cwd=str(SCRIPT_DIR),
                 env=env,
                 stdout=subprocess.PIPE,
@@ -485,6 +423,12 @@ _NT_DLL = None
 
 
 def _suspend(pid):
+    if os.name != "nt":
+        try:
+            os.kill(pid, signal.SIGSTOP)
+            return True
+        except Exception:
+            return False
     global _NT_DLL
     try:
         import ctypes
@@ -501,6 +445,12 @@ def _suspend(pid):
 
 
 def _resume(pid):
+    if os.name != "nt":
+        try:
+            os.kill(pid, signal.SIGCONT)
+            return True
+        except Exception:
+            return False
     try:
         import ctypes
         _NT_DLL = ctypes.WinDLL("ntdll.dll")
@@ -547,11 +497,49 @@ def api_status():
         "runner": runner_state,
         "stats": stats.snapshot(runner_state["session_seconds"]),
         "adb": ADB,
+        "platform": current_platform(),
+        "platform_pref": _platform_pref,
+        "platforms": list_all_devices(),
+    }
+
+
+class PlatformBody(BaseModel):
+    platform: str = "auto"       # auto | android | ios
+
+
+@app.post("/api/platform")
+def api_platform(body: PlatformBody):
+    """切换控制台要操作的目标平台。"""
+    global _platform_pref
+    value = (body.platform or "auto").lower()
+    if value not in ("auto", "android", "ios"):
+        return {"ok": False, "message": "platform 只能是 auto / android / ios"}
+    _platform_pref = value
+    clear_backend_cache()
+    try:
+        PLATFORM_FILE.write_text(value + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "platform_pref": value,
+        "platform": current_platform(),
+        "device": device_snapshot(),
+        "platforms": list_all_devices(),
+        "message": {"auto": "自动检测", "android": "安卓模式", "ios": "iPhone 模式"}[value],
     }
 
 
 @app.get("/api/screen.jpg")
 def api_screen():
+    # iOS 的 CoreDevice 隧道同一时间只能被一个进程占用。脚本运行时如果
+    # 网页预览也去截图，会把脚本的截图通道挤掉，出现连续「截图失败」。
+    if current_platform() == "ios" and runner.state().get("running"):
+        frame = runner.latest_frame
+        if frame:
+            return Response(frame, media_type="image/jpeg",
+                            headers={"Cache-Control": "no-store"})
+        raise HTTPException(503, "脚本正在启动，稍等预览画面")
     img = grab_screen()
     if img is None:
         raise HTTPException(503, "截图失败，检查设备连接")
@@ -562,6 +550,18 @@ def api_screen():
     if not ok:
         raise HTTPException(500, "编码失败")
     return Response(buf.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/script/frame")
+async def api_script_frame(request: Request):
+    """脚本子进程推送最新画面，避免网页预览和脚本抢 iPhone 的 CoreDevice 隧道。"""
+    data = await request.body()
+    if data[:2] != b"\xff\xd8":
+        return {"ok": False, "message": "不是 JPEG"}
+    with runner.lock:
+        runner.latest_frame = data
+        runner.latest_frame_at = time.time()
+    return {"ok": True}
 
 
 class ConnectBody(BaseModel):
@@ -583,6 +583,26 @@ def api_auto_connect():
     关键点：unauthorized 说明 TCP 已经通了，手机正在等用户点「允许」，
     这时立刻返回 needs_auth，前端才好提示用户去看手机屏幕。
     """
+    clear_backend_cache()
+    backend = get_backend()
+    if backend.kind == "ios":
+        devices = backend.devices()
+        if devices:
+            return {
+                "ok": True,
+                "device": devices[0],
+                "devices": devices,
+                "steps": ["通过 usbmuxd 检测到 iPhone"],
+                "message": f"iPhone 已连接：{devices[0]['serial']}",
+            }
+        return {
+            "ok": False,
+            "devices": [],
+            "steps": ["未检测到 iPhone"],
+            "message": "未检测到 iPhone。请用数据线连接、信任此电脑，"
+                       "并在 iPhone 设置 → 隐私与安全性 → 开发者模式 中打开开发者模式。",
+        }
+
     steps = []
 
     def note(msg):
@@ -752,6 +772,8 @@ def api_adb_pair(body: PairBody):
       拿到 IP:端口 和 六位配对码，填到界面里。
     配对成功后再用主页面显示的端口 connect。
     """
+    if (guard := _ios_guard("无线调试配对")):
+        return guard
     host = body.host.strip()
     code = body.code.strip()
     if not host or not code:
@@ -796,6 +818,8 @@ def api_adb_pair(body: PairBody):
 @app.post("/api/adb/restart")
 def api_adb_restart():
     """重启 adb server。设备显示 offline 或连不上时用。"""
+    if (guard := _ios_guard("重启 adb")):
+        return guard
     adb("kill-server", timeout=10)
     time.sleep(1.5)
     adb("start-server", timeout=15)
@@ -808,6 +832,8 @@ def api_adb_restart():
 @app.post("/api/adb/reconnect")
 def api_adb_reconnect():
     """断开所有连接后重新扫描，并把 mDNS 和服务端的无线连接都试一遍。"""
+    if (guard := _ios_guard("重新扫描 adb")):
+        return guard
     adb("disconnect", timeout=10) if False else None
     # 断开所有无线连接
     rc, out, _ = adb("devices", "-l")
@@ -829,6 +855,8 @@ def api_adb_reconnect():
 @app.post("/api/adb/revoke-tip")
 def api_adb_revoke_tip():
     """返回「如何重新授权」的说明文本，供界面展示。"""
+    if (guard := _ios_guard("adb 授权")):
+        return guard
     return {
         "ok": True,
         "steps": [
@@ -854,6 +882,8 @@ def api_adb_reauth():
     做法：备份并换掉本地 adbkey → 重启 adb server → 重新 connect。
     手机看到一个陌生公钥，就会弹出授权框。
     """
+    if (guard := _ios_guard("adb 重新授权")):
+        return guard
     key = Path.home() / ".android" / "adbkey"
     pub = Path.home() / ".android" / "adbkey.pub"
     steps = []
@@ -906,6 +936,8 @@ def api_adb_reauth():
 
 @app.post("/api/connect")
 def api_connect(body: ConnectBody):
+    if (guard := _ios_guard("手动 adb 连接")):
+        return guard
     host = body.host.strip()
     if not host:
         return {"ok": False, "message": "请填写 IP:端口"}
@@ -939,26 +971,27 @@ def api_connect(body: ConnectBody):
 
 @app.post("/api/disconnect")
 def api_disconnect():
+    if (guard := _ios_guard("断开 adb")):
+        return guard
     rc, out, err = adb("disconnect", timeout=15)
     return {"ok": True, "message": (out + err).decode("utf-8", "replace").strip()}
 
 
 @app.post("/api/device/launch-app")
 def api_launch_app():
-    dev = pick_device()
-    if not dev:
+    backend = get_backend()
+    if not backend.connected:
         raise HTTPException(503, "没有可用设备")
-    adb("-s", dev["serial"], "shell", "monkey", "-p", APP_PACKAGE,
-        "-c", "android.intent.category.LAUNCHER", "1")
+    backend.launch_app()
     return {"ok": True}
 
 
 @app.post("/api/device/wake")
 def api_wake():
-    dev = pick_device()
-    if not dev:
+    backend = get_backend()
+    if not backend.connected:
         raise HTTPException(503, "没有可用设备")
-    adb("-s", dev["serial"], "shell", "input", "keyevent", "KEYCODE_WAKEUP")
+    backend.wake()
     return {"ok": True}
 
 
@@ -971,12 +1004,7 @@ _scrcpy_proc = {"proc": None, "serial": ""}
 
 
 def _scrcpy_exe():
-    for p in (TOOLS_DIR.parent / "scrcpy" / "scrcpy.exe",
-              SCRIPT_DIR / "scrcpy" / "scrcpy.exe",
-              SCRIPT_DIR / "scrcpy.exe"):
-        if p.is_file():
-            return str(p)
-    return ""
+    return find_scrcpy() or ""
 
 
 def _kill_scrcpy():
@@ -1001,6 +1029,8 @@ def api_screen_off():
     用 scrcpy --turn-screen-off 实现，并且不传 --stay-awake
     （那个参数反而会让屏幕一直亮着）。scrcpy 需要常驻，退出屏幕就亮。
     """
+    if (guard := _ios_guard("熄屏运行")):
+        return guard
     dev = pick_device()
     if not dev:
         raise HTTPException(503, "没有可用设备")
@@ -1009,7 +1039,7 @@ def api_screen_off():
     exe = _scrcpy_exe()
     if not exe:
         return {"ok": False, "screen_off": False,
-                "message": "没找到 scrcpy.exe，请确认 tools/scrcpy/ 目录存在"}
+                "message": "没找到 scrcpy。macOS 可执行：brew install scrcpy"}
 
     # 亮度先归位，别把用户原始亮度弄丢
     if _saved_brightness["value"] is not None:
@@ -1086,6 +1116,8 @@ def api_screen_off():
 @app.post("/api/device/screen-on")
 def api_screen_on():
     """点亮屏幕：停掉 scrcpy，屏幕自己就亮回来；再补一次 WAKEUP 兜底。"""
+    if (guard := _ios_guard("熄屏运行")):
+        return guard
     dev = pick_device()
     if not dev:
         raise HTTPException(503, "没有可用设备")
@@ -1215,6 +1247,8 @@ def display_is_off(serial):
 @app.get("/api/device/screen")
 def api_screen_state():
     """给前端同步熄屏按钮的真实状态（刷新页面后也能对上）。"""
+    if current_platform() == "ios":
+        return {"ok": True, "screen_off": False}
     dev = pick_device()
     if not dev:
         return {"ok": False, "screen_off": False}
@@ -1224,6 +1258,9 @@ def api_screen_state():
 
 @app.get("/api/device/brightness")
 def api_brightness_get():
+    if current_platform() == "ios":
+        return {"ok": True, "pct": 50, "level": None, "saved": None,
+                "dnd": False, "screen_off": False}
     dev = pick_device()
     if not dev:
         return {"ok": False, "pct": 50, "level": None, "saved": None,
@@ -1256,6 +1293,8 @@ def api_dim(body: DimBody):
     脚本下次启动时由 live_screen 传给 scrcpy。
     同时把屏幕亮度调到最低，作为脚本未运行时的补充。
     """
+    if (guard := _ios_guard("亮度调节")):
+        return guard
     dev = pick_device()
     if not dev:
         raise HTTPException(503, "没有可用设备")
@@ -1321,6 +1360,8 @@ def api_mute(body: MuteBody):
     静音：把媒体音量降到 0 并记下原值。
     恢复：还原到静音前的音量，而不是固定某个值。
     """
+    if (guard := _ios_guard("一键静音")):
+        return guard
     dev = pick_device()
     if not dev:
         raise HTTPException(503, "没有可用设备")
@@ -1344,6 +1385,8 @@ def api_mute(body: MuteBody):
 
 @app.get("/api/device/mute")
 def api_mute_get():
+    if current_platform() == "ios":
+        return {"muted": False, "saved": None}
     return {"muted": _saved_volume["muted"], "saved": _saved_volume["music"]}
 
 
@@ -1354,6 +1397,8 @@ class DndBody(BaseModel):
 @app.post("/api/device/dnd")
 def api_dnd(body: DndBody):
     """勿扰模式：运行脚本时屏蔽通知横幅，避免挡住右上角按钮。"""
+    if (guard := _ios_guard("勿扰模式")):
+        return guard
     dev = pick_device()
     if not dev:
         raise HTTPException(503, "没有可用设备")
@@ -1377,6 +1422,8 @@ class StayOnBody(BaseModel):
 def api_stay_awake(body: StayOnBody):
     """息屏运行的关键：让 CPU 保持唤醒、不锁屏，避免息屏后 adb 掉线。
     stay_on_while_plugged_in 在充电时保持常亮。"""
+    if (guard := _ios_guard("保持常亮")):
+        return guard
     dev = pick_device()
     if not dev:
         raise HTTPException(503, "没有可用设备")
@@ -1388,19 +1435,19 @@ def api_stay_awake(body: StayOnBody):
 
 @app.post("/api/device/tap")
 def api_tap(x: int, y: int):
-    dev = pick_device()
-    if not dev:
+    backend = get_backend()
+    if not backend.connected:
         raise HTTPException(503, "没有可用设备")
-    adb("-s", dev["serial"], "shell", "input", "tap", str(x), str(y))
+    backend.tap(x, y)
     return {"ok": True}
 
 
 @app.post("/api/device/back")
 def api_back():
-    dev = pick_device()
-    if not dev:
+    backend = get_backend()
+    if not backend.connected:
         raise HTTPException(503, "没有可用设备")
-    adb("-s", dev["serial"], "shell", "input", "keyevent", "4")
+    backend.back()
     return {"ok": True}
 
 
@@ -1563,6 +1610,8 @@ def _cleanup_on_exit():
         if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/IM", "scrcpy.exe"],
                            capture_output=True, timeout=5)
+        else:
+            _kill_scrcpy()
     except Exception:
         pass
 
@@ -1574,6 +1623,14 @@ def _cleanup_on_exit():
                 adb("-s", dev["serial"], "shell", "cmd",
                     "notification", "set_dnd", "off")
             _saved_dnd["on"] = False
+    except Exception:
+        pass
+
+    # 释放 iPhone CoreDevice 隧道
+    try:
+        backend = get_backend()
+        if hasattr(backend, "close"):
+            backend.close()
     except Exception:
         pass
 

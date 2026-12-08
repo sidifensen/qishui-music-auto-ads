@@ -7,6 +7,7 @@ debug_clicks/
 stats.json
 /shots/*
 !/shots/ui_new.png
+!/shots/ui_ios.png
 
 # 临时文件
 _*.png
@@ -27,3 +28,4 @@ desktop.ini
 
 # 上次连接的设备地址（含内网 IP，不入库）
 last_addr.txt
+platform.txt
